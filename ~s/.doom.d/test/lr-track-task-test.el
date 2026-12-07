@@ -41,9 +41,16 @@
 (defun lr-track-task-test--headings ()
   (mapcar #'cadr (lr-track--task-candidates)))
 
+(ert-deftest lr-track-task-test-replaces-cache-from-older-tracker-on-reload ()
+  (lr-track-task-test--with-files
+    (setq lr-track--task-cache (cons (float-time) '(("Stale" "Stale"))))
+    (lr-track-task-test--write "tasks.org" org-directory "* TODO Current\n")
+    (should (equal (lr-track-task-test--headings) '("Current")))))
+
 (ert-deftest lr-track-task-test-searches-org-roam-and-agenda-without-visiting ()
   (lr-track-task-test--with-files
-    (let* ((org-file (lr-track-task-test--write "nested/t.org" org-directory
+    (let* ((exec-path nil)
+           (org-file (lr-track-task-test--write "nested/t.org" org-directory
                                                 "* TODO Untagged task\n* DONE Finished\n"))
            (outside (lr-track-task-test--write "n.org" (expand-file-name "elsewhere/" root)
                                                "#+TODO: NEXT | PASS\n* NEXT Roam task\n"))
@@ -57,6 +64,27 @@
                      '("Agenda task" "Roam task" "Untagged task")))
       (dolist (file (list org-file outside agenda-file))
         (should-not (find-buffer-visiting file))))))
+
+(ert-deftest lr-track-task-test-uses-fast-discovery-for-symlinked-and-hidden-files ()
+  (skip-unless (executable-find "rg"))
+  (lr-track-task-test--with-files
+    (let ((target (lr-track-task-test--write "note\nname.org" (expand-file-name "outside/" root)
+                                            "* TODO Under a symlink\n")))
+      (make-directory org-directory t)
+      (make-symbolic-link (file-name-directory target) (expand-file-name ".linked" org-directory))
+      (lr-track-task-test--write ".ignore" org-directory "*.org\n")
+      (cl-letf (((symbol-function 'directory-files-recursively)
+                 (lambda (&rest _) (ert-fail "Local discovery unexpectedly used the Lisp fallback"))))
+        (should (equal (lr-track-task-test--headings) '("Under a symlink")))))))
+
+(ert-deftest lr-track-task-test-matches-discovered-paths-to-open-buffers ()
+  (skip-unless (and (executable-find "rg") (coding-system-p 'utf-8-hfs-unix)))
+  (lr-track-task-test--with-files
+    (let* ((file-name-coding-system 'utf-8-hfs-unix)
+           (target (lr-track-task-test--write "café.org" org-directory "* TODO Only once\n")))
+      (make-symbolic-link target (expand-file-name "alias.org" org-directory))
+      (find-file-noselect target)
+      (should (equal (lr-track-task-test--headings) '("Only once"))))))
 
 (ert-deftest lr-track-task-test-distinguishes-same-title-and-preserves-history ()
   (lr-track-task-test--with-files

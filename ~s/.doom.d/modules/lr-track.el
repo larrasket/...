@@ -1118,28 +1118,60 @@ Keep the earliest start until the reminder is opened."
 (cl-defstruct lr-track--task
   heading file tags location line text revision recent)
 
+(defun lr-track--task-root-files (root visited)
+  "Find Org files below ROOT, using VISITED to avoid recursive symlink cycles."
+  (let* ((rg (and (not (file-remote-p root)) (executable-find "rg")))
+         (result
+          (when rg
+            (with-temp-buffer
+              (let* ((default-directory root)
+                     (coding-system-for-read
+                      (or file-name-coding-system default-file-name-coding-system))
+                     (status
+                      (ignore-error file-error
+                        (process-file rg nil '(t nil) nil "--no-config" "--files" "--null"
+                                      "--no-ignore" "--hidden" "--follow"
+                                      "--glob" "*.org" "--" root))))
+                ;; A broken link or a cycle can give status 2 alongside valid paths.
+                (when (or (memq status '(0 1))
+                          (and (eq status 2) (> (buffer-size) 0)))
+                  (cons t (split-string (buffer-string) "\0" t))))))))
+    (if result
+        (cdr result)
+      (directory-files-recursively
+       root "\\.org\\'" nil
+       (lambda (dir)
+         (let ((dir (file-truename dir)))
+           (when (and (not (gethash dir visited)) (file-readable-p dir))
+             (puthash dir t visited))))
+       t))))
+
+(defun lr-track--task-file-truename (file directories)
+  "Resolve FILE using a scan-local cache of canonical DIRECTORIES."
+  (if (or (eq system-type 'windows-nt) (find-file-name-handler file 'file-truename))
+      (file-truename file)
+    (let* ((directory (file-name-directory file))
+           (canonical (or (gethash directory directories)
+                          (puthash directory (file-truename directory) directories)))
+           (path (concat canonical (file-name-nondirectory file))))
+      (if (file-symlink-p path) (file-truename path) path))))
+
 (defun lr-track--task-files ()
   "List closed-file search sources independently of the Roam project index."
   (let ((visited (make-hash-table :test #'equal))
+        (directories (make-hash-table :test #'equal))
         (files (org-agenda-files t)))
     (dolist (root (list org-directory (bound-and-true-p org-roam-directory)))
       (when (and root (file-readable-p root) (file-directory-p root))
         (let ((root (file-truename root)))
           (unless (gethash root visited)
             (puthash root t visited)
-            (setq files
-                  (nconc files
-                         (directory-files-recursively
-                          root "\\.org\\'" nil
-                          (lambda (dir)
-                            (let ((dir (file-truename dir)))
-                              (when (and (not (gethash dir visited)) (file-readable-p dir))
-                                (puthash dir t visited))))
-                          t)))))))
+            (setq files (nconc files (lr-track--task-root-files root visited)))))))
     (delete-dups
      (delq nil
            (mapcar (lambda (file)
-                     (when-let* ((path (ignore-error file-error (file-truename file)))
+                     (when-let* ((path (ignore-error file-error
+                                        (lr-track--task-file-truename file directories)))
                                  ((not (string-match-p "\\.\\(?:gpg\\|age\\)\\'" (downcase path)))))
                        path))
                    files)))))
@@ -1224,7 +1256,7 @@ REVISION is a disk snapshot, or nil for a live buffer."
 (defun lr-track--collect-tasks ()
   "Collect recent headings and unfinished tasks from the configured Org sources."
   (require 'org)
-  (unless lr-track--task-cache
+  (unless (hash-table-p lr-track--task-cache)
     (setq lr-track--task-cache (make-hash-table :test #'equal)))
   (let ((seen (make-hash-table :test #'equal))
         (open (make-hash-table :test #'equal))
