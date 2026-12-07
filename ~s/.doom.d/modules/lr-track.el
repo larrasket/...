@@ -1437,10 +1437,12 @@ its one legitimate use, since sleep/away time has no task home."
                (lr-track--fmt-dur (lr-track--clock-minutes start-float end-float)))
       t)))
 
-(defun lr-track--pick-and-clock ()
-  "Pick a task and clock into it now."
-  (when-let* ((task (lr-track--pick-task "Clock in now (search tasks): " t)))
-    (lr-track--clock-task-from task nil)))
+(defun lr-track--pick-and-clock (&optional offer-past-time)
+  "Pick a task to start.  With OFFER-PAST-TIME, also offer historical entry."
+  (let ((task (lr-track--pick-task "What are you working on? " t
+                                   (when offer-past-time '(("Add past time" . :past-time))))))
+    (cond ((eq (cdr task) :past-time) (lr-track-backfill))
+          (task (lr-track--clock-task-from task nil)))))
 
 (defun lr-track--checkin-clocked (_context)
   "Show the running clock and ask what to do with it."
@@ -1981,6 +1983,18 @@ Empty input returns DEFAULT.  ACTION describes the empty-input action."
                          (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time now)))
                 (sit-for 1.3)))))))))
 
+(defun lr-track--choose-end (cursor limit segments label default action)
+  "Choose how to end LABEL within the range from CURSOR to LIMIT."
+  (lr-track--tl-update cursor segments label)
+  (pcase (car (read-multiple-choice
+               (format "%s from %s. " label (lr-track--date-time cursor))
+               `((?r ,action "use this time")
+                 (?d "choose end in Org" "open the Org date picker")
+                 (?a "adjust duration" "use the timeline or enter a duration"))))
+    (?r default)
+    (?d (lr-track--read-date-time "End time" limit (or default limit) cursor))
+    (?a (lr-track--read-until cursor limit segments label default action))))
+
 (defun lr-track--backfill (since &optional until progress)
   "Review SINCE through UNTIL (or now), one confirmed segment at a time.
 Without UNTIL, an ongoing task can start a running clock.  Call PROGRESS
@@ -2006,7 +2020,7 @@ with the next unreviewed time after logging or skipping each segment."
                        (action (cond (skip (format "skip to %s" (lr-track--date-time default)))
                                      (default (format "log to %s" (lr-track--date-time default)))
                                      (t (format "clock in from %s" (lr-track--date-time cursor)))))
-                       (end (lr-track--read-until cursor now ordered (car task) default action)))
+                       (end (lr-track--choose-end cursor now ordered (car task) default action)))
                   (cond
                    ((null end)
                     (when (lr-track--clock-task-from task cursor) (throw 'finish t)))
@@ -2018,32 +2032,29 @@ with the next unreviewed time after logging or skipping each segment."
       (lr-track--tl-end))))
 
 (defun lr-track--read-date-time (prompt latest &optional default after)
-  "Read a local date and time at or before LATEST and strictly AFTER, if given."
-  (let ((label (if default
-                   (format "%s (YYYY-MM-DD HH:MM, RET for %s): " prompt (lr-track--date-time default))
-                 (format "%s (YYYY-MM-DD HH:MM): " prompt)))
-        input)
-    (catch 'valid
-      (while t
-        (setq input (string-trim (read-string label input)))
-        (let ((time (if (string-empty-p input) default (lr-track--parse-date-time input))))
-          (if (and time (<= time latest) (or (null after) (< after time)))
-              (throw 'valid time)
-            (setq label (format "Enter a date and time %sby %s: "
-                                (if after (format "after %s and " (lr-track--date-time after)) "")
-                                (lr-track--date-time latest)))))))))
+  "Read a historical date in Org, at or before LATEST and after AFTER if set."
+  (let ((org-read-date-prefer-future nil)
+        (suggested (or default latest))
+        time)
+    (while (progn
+             (setq time (float-time (org-read-date t t nil prompt (seconds-to-time suggested))))
+             (or (> (lr-track--clock-minutes latest time) 0)
+                 (and after (<= (lr-track--clock-minutes after time) 0))))
+      (setq prompt (format "Select %sby %s" (if after (format "after %s and " (lr-track--date-time after)) "")
+                           (lr-track--date-time latest))))
+    time))
 
 ;;;###autoload
 (defun lr-track-backfill ()
-  "Log past activities between two dates you choose, oldest first."
+  "Choose an activity and add a closed interval using Org's date picker."
   (interactive)
   (require 'org-clock)
-  (let* ((lr-track--resolving t)
-         (now (float-time))
-         (latest (if (lr-track--clocking-p) (float-time org-clock-start-time) now))
-         (start (lr-track--read-date-time "Review from" (- latest 60.0)))
-         (end (lr-track--read-date-time "Review until" latest latest start)))
-    (lr-track--backfill start end)))
+  (let ((lr-track--resolving t))
+    (when-let* ((task (lr-track--pick-task "Add past time to which activity? ")))
+      (let* ((latest (if (lr-track--clocking-p) (float-time org-clock-start-time) (float-time)))
+             (start (lr-track--read-date-time "Start time" (- latest 60.0)))
+             (end (lr-track--read-date-time "End time" latest latest start)))
+        (lr-track--log-task-interval task start end)))))
 
 (defun lr-track--backfill-pending (since)
   "Review the gap from SINCE, preserving progress if the review is interrupted."
@@ -2060,20 +2071,21 @@ with the next unreviewed time after logging or skipping each segment."
     (if (and since (>= (- now since) 60.0))
         (pcase (car (read-multiple-choice
                      (format "Review time from %s? " (lr-track--date-time since))
-                     '((?r "review" "confirm the start time and label the time since then")
+                     '((?r "pick an activity" "label the gap from the time shown")
                        (?n "clock in now" "pick a task starting now")
+                       (?a "add past time" "choose an activity and dates in Org")
                        (?d "dismiss" "clear this reminder")
                        (?z "later" "leave the check-in pending"))))
-          (?r (lr-track--backfill-pending
-               (lr-track--read-date-time "Review from" (- now 60.0) since)))
+          (?r (lr-track--backfill-pending since))
           (?n (lr-track--pick-and-clock))
+          (?a (lr-track-backfill) nil)
           (?d t))
-      (lr-track--pick-and-clock))))
+      (lr-track--pick-and-clock t))))
 
 ;;;###autoload
 (defun lr-track-checkin (&optional context)
   "Review the pending reminder or the current clock, or pick a task.
-With a prefix argument, review a past range using `lr-track-backfill'."
+With a prefix argument, add past time using `lr-track-backfill'."
   (interactive "P")
   (require 'org-clock)
   (let ((lr-track--resolving t))
