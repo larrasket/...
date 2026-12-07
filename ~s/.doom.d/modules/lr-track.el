@@ -62,6 +62,7 @@
 (declare-function org-time-string-to-time "org" (s))
 (defvar org-clock-hd-marker)
 (defvar org-clock-start-time)
+(defvar org-clock-out-time)
 (defvar org-clock-current-task)
 (defvar org-clock-in-resume)
 (defvar org-clock-continuously)
@@ -186,8 +187,8 @@ A number enables the separate banner."
   :type '(choice (const :tag "Disabled" nil) number))
 
 (defcustom lr-track-checkin-on-return t
-  "Show a check-in reminder when you come back to Emacs after an absence.
-Use SPC d j to open the check-in."
+  "Ask for a check-in when you come back to Emacs after an absence.
+Use SPC d j if you leave the check-in pending."
   :type 'boolean)
 
 (defcustom lr-track-checkin-after-seconds 180.0
@@ -199,8 +200,8 @@ Use SPC d j to open the check-in."
   :type 'number)
 
 (defcustom lr-track-checkin-on-startup t
-  "Show a check-in reminder at startup after a prior session.
-Use SPC d j to open the check-in."
+  "Ask for a check-in at startup.
+Use SPC d j if you leave the check-in pending."
   :type 'boolean)
 
 (defcustom lr-track-log-activity nil
@@ -304,6 +305,11 @@ collapse every classification to unknown.")
 (defvar lr-track--last-checkin 0.0 "Float time of the last return check-in reminder.")
 (defvar lr-track--pending-checkin-context nil "Context of the pending check-in reminder.")
 (defvar lr-track--checkin-since nil "Earliest known start time for the pending check-in.")
+(defvar lr-track--checkin-until nil "Upper bound of a pending review when a new clock has started.")
+(defvar lr-track--checkin-timer nil "Timer for the next automatic check-in attempt.")
+(defvar lr-track--checkin-auto-armed nil "Whether the pending reminder can still open automatically.")
+(defvar lr-track--automatic-checkin nil "Non-nil when a timer opened the check-in.")
+(defvar lr-track--automatic-checkin-frame nil "Frame reading the automatic review choice, if any.")
 
 (defvar lr-track--tick-attention '(:state unknown) "This tick's raw classification.")
 (defvar lr-track--last-state nil "Previous tick's raw state (for hysteresis).")
@@ -365,7 +371,14 @@ regains focus after a real absence, queue a return check-in reminder."
                  lr-track--unfocused-since
                  (>= (- (float-time) lr-track--unfocused-since) lr-track-checkin-after-seconds))
         (lr-track--trigger-checkin 'return lr-track--unfocused-since))
-      (setq lr-track--unfocused-since nil)))))
+      (setq lr-track--unfocused-since nil)))
+    (if lr-track--focused-p
+        (lr-track--schedule-automatic-checkin)
+      (lr-track--cancel-checkin-timer))
+    (when (and lr-track--automatic-checkin-frame
+               (not (and (frame-live-p lr-track--automatic-checkin-frame)
+                         (memq (frame-focus-state lr-track--automatic-checkin-frame) '(t unknown)))))
+      (lr-track--drop-automatic-checkin-choice))))
 
 (defun lr-track-sense-healthy-p ()
   (< lr-track--sense-failures lr-track--sense-max-failures))
@@ -713,7 +726,6 @@ or inverted interval.  See the module commentary for why each guard exists."
 (declare-function org-clock-clock-cancel "org-clock" (&optional clock))
 (declare-function org-is-active-clock "org-clock" (clock))
 (declare-function org-clocking-buffer "org-clock" ())
-(declare-function org-read-date "org" (&optional with-time to-time from-string prompt default-time default-input inactive))
 
 (defun lr-track--cache-dir ()
   (expand-file-name "lr-track/" (or (bound-and-true-p doom-data-dir) user-emacs-directory)))
@@ -790,13 +802,14 @@ Returns the list of outcomes.  Opened buffers do not get the save-time rewriters
         (outcomes nil))
     (dolist (clock (org-find-open-clocks file))
       (unless (and (fboundp 'org-is-active-clock) (org-is-active-clock clock))
-        (let ((choice (lr-track--recover-prompt task at)))
-          (pcase choice
-            (?n (push 'left outcomes))
-            (?e (let ((picked (org-read-date t t nil "Close the dangling clock at: ")))
-                  (push (if picked (lr-track--recover-close clock picked) 'left) outcomes)))
-            (?y (push (lr-track--recover-close clock at) outcomes)))
-          (when (memq choice '(?y ?e))
+        (let ((outcome (pcase (lr-track--recover-prompt task at)
+                         (?e (let ((picked (lr-track--read-clock-end
+                                            (float-time (cdr clock)) task "leave clock open")))
+                               (if picked (lr-track--recover-close clock (seconds-to-time picked)) 'left)))
+                         (?y (lr-track--recover-close clock at))
+                         (_ 'left))))
+          (push outcome outcomes)
+          (unless (eq outcome 'left)
             (let ((buf (marker-buffer (car clock))))
               (when (buffer-live-p buf)
                 (lr-track--save-buffer buf)
@@ -1087,12 +1100,80 @@ re-arms so you get at most one check-in per `lr-track-elsewhere-checkin-seconds'
 
 ;;;; check-in (the coach)
 
+(defun lr-track--cancel-checkin-timer ()
+  "Cancel the automatic check-in timer, leaving the reminder armed."
+  (when (timerp lr-track--checkin-timer)
+    (cancel-timer lr-track--checkin-timer))
+  (setq lr-track--checkin-timer nil))
+
+(defun lr-track--disarm-automatic-checkin ()
+  "Stop automatic attempts for the pending reminder."
+  (setq lr-track--checkin-auto-armed nil)
+  (lr-track--cancel-checkin-timer))
+
+(defun lr-track--schedule-automatic-checkin ()
+  "Schedule a pending check-in after Emacs has held focus briefly."
+  (when (and lr-track--checkin-auto-armed lr-track--focused-p
+             (not (or noninteractive lr-track--checkin-timer)))
+    ;; A regular delay starts here even when Emacs was already idle before focus.
+    (setq lr-track--checkin-timer (run-at-time 1.5 nil #'lr-track--maybe-ask-checkin))))
+
+(defun lr-track--maybe-ask-checkin ()
+  "Open the pending check-in once when its frame and keyboard are available."
+  (setq lr-track--checkin-timer nil)
+  (let ((context lr-track--pending-checkin-context))
+    (when (and lr-track--checkin-auto-armed lr-track--focused-p
+               (memq (frame-focus-state (selected-frame)) '(t unknown))
+               (pcase context
+                 ('startup lr-track-checkin-on-startup)
+                 ('return lr-track-checkin-on-return)))
+      (let ((idle (current-idle-time)))
+        (if (or (not lr-track--recovered) lr-track--resolving
+                (active-minibuffer-window) (> (recursion-depth) 0)
+                executing-kbd-macro defining-kbd-macro overriding-terminal-local-map
+                (input-pending-p) (not idle) (< (float-time idle) 1.0))
+            (lr-track--schedule-automatic-checkin)
+          (lr-track--disarm-automatic-checkin)
+          (let ((lr-track--automatic-checkin t))
+            (condition-case err
+                (lr-track-checkin context)
+              (quit nil)
+              (error (lr-track--log 'checkin err)))))))))
+
+(defun lr-track--drop-automatic-checkin-choice ()
+  "Dismiss an automatic review choice as soon as its frame loses focus."
+  (when lr-track--automatic-checkin-frame
+    (setq lr-track--automatic-checkin-frame nil)
+    (push 'lr-track--checkin-choice-dropped unread-command-events)))
+
+(defun lr-track--read-checkin-choice (prompt choices)
+  "Read the first check-in choice from CHOICES with PROMPT.
+Automatic check-ins show Meta shortcuts so ordinary typing stays in the
+buffer.  Other keys dismiss the question and are returned to the command loop."
+  (if (not lr-track--automatic-checkin)
+      (read-multiple-choice prompt choices)
+    (let* ((labels (mapconcat (lambda (choice) (format "M-%c %s" (car choice) (cadr choice)))
+                              choices "  "))
+           (lr-track--automatic-checkin-frame (selected-frame))
+           (key (unwind-protect
+                    (condition-case nil
+                        (with-timeout (15 nil) (read-key (format "%s %s" prompt labels) t))
+                      (quit nil))
+                  (setq unread-command-events
+                        (remq 'lr-track--checkin-choice-dropped unread-command-events)))))
+      (cond
+       ((memq key '(nil lr-track--checkin-choice-dropped)) nil)
+       ((and lr-track--automatic-checkin-frame
+             (integerp key) (equal (event-modifiers key) '(meta))
+             (assq (event-basic-type key) choices)))
+       (t (push (cons t key) unread-command-events) nil)))))
+
 (defun lr-track--trigger-checkin (context since)
   "Show a check-in reminder for CONTEXT (`return' or `startup') starting at SINCE.
 Keep the earliest start until the reminder is opened."
   (cond
    (lr-track--resolving nil)
-   ((eq lr-track--pending-checkin-context 'review)
+   ((or lr-track--checkin-until (eq lr-track--pending-checkin-context 'review))
     (setq lr-track--away-pending nil))
    (lr-track--pending-checkin-context
     (when (and since (or (not lr-track--checkin-since) (< since lr-track--checkin-since)))
@@ -1106,9 +1187,11 @@ Keep the earliest start until the reminder is opened."
       (setq lr-track--last-checkin (float-time)))
     (setq lr-track--pending-checkin-context context
           lr-track--checkin-since since
+          lr-track--checkin-auto-armed t
           lr-track--away-pending nil)
     (lr-track--modeline-refresh)
-    (force-mode-line-update t))))
+    (force-mode-line-update t)
+    (lr-track--schedule-automatic-checkin))))
 
 (defvar lr-track--task-cache nil
   "Task snapshots for closed Org files, keyed by file name.")
@@ -1396,7 +1479,16 @@ Search by title, file name, or tag.  An unmatched name offers to create a TODO."
 
 (defun lr-track--gap-start ()
   "Return a suggested start for reviewing a gap, if one is pending."
-  (or (plist-get lr-track--last-close :at) lr-track--checkin-since))
+  (if (eq lr-track--pending-checkin-context 'review) lr-track--checkin-since
+    (or (plist-get lr-track--last-close :at) lr-track--checkin-since)))
+
+(defun lr-track--bound-pending-review (at)
+  "Keep an earlier pending review separate from a new clock starting at AT."
+  (when-let* ((since (lr-track--gap-start))
+              ((> (lr-track--clock-minutes since at) 0)))
+    (setq lr-track--checkin-since since
+          lr-track--pending-checkin-context 'review
+          lr-track--checkin-until (min at (or lr-track--checkin-until at)))))
 
 (defun lr-track--clock-task-from (task since)
   "Clock into TASK (LABEL . MARKER) at SINCE, or at the current time if nil."
@@ -1437,34 +1529,43 @@ its one legitimate use, since sleep/away time has no task home."
                (lr-track--fmt-dur (lr-track--clock-minutes start-float end-float)))
       t)))
 
-(defun lr-track--pick-and-clock (&optional offer-past-time)
-  "Pick a task to start.  With OFFER-PAST-TIME, also offer historical entry."
-  (let ((task (lr-track--pick-task "What are you working on? " t
-                                   (when offer-past-time '(("Add past time" . :past-time))))))
-    (cond ((eq (cdr task) :past-time) (lr-track-backfill))
-          (task (lr-track--clock-task-from task nil)))))
+(defun lr-track--pick-and-clock ()
+  "Pick a task and start a clock now."
+  (when-let* ((task (lr-track--pick-task "What are you working on? " t)))
+    (lr-track--clock-task-from task nil)))
 
 (defun lr-track--checkin-clocked (_context)
-  "Show the running clock and ask what to do with it."
+  "Offer review of an earlier gap or of the running clock."
   (let* ((task (or (lr-track--clock-task) "your task"))
          (start (float-time org-clock-start-time))
-         (choice (car (read-multiple-choice
-                       (format "%s has been running since %s. " task (lr-track--date-time start))
-                       '((?y "keep running" "leave this clock running")
+         (original-marker (and (markerp org-clock-hd-marker) (copy-marker org-clock-hd-marker)))
+         (gap (progn (lr-track--bound-pending-review start) lr-track--checkin-until))
+         (choice (car (lr-track--read-checkin-choice
+                       (if gap (format "Review time from %s to %s? "
+                                       (lr-track--date-time lr-track--checkin-since) (lr-track--date-time gap))
+                         (format "Review %s, running since %s? " task (lr-track--date-time start)))
+                       `((?r "review" ,(if gap "use the timeline for the earlier gap"
+                                         "choose an end on the timeline or keep clocking"))
+                         (?y "keep running" "leave this clock running")
                          (?s "switch now" "pick a task, then end this clock and start the next")
                          (?o "stop now" "clock out at the current time")
-                         (?e "end earlier" "choose this clock's end time and review the rest")
-                         (?z "later" "leave the check-in pending"))))))
+                         (?z "later" "leave the check-in pending")))))
+         (end (and (eq choice ?r) (null gap) (lr-track--read-clock-end start task "keep clock running"))))
+    (when (or end (eq choice ?o))
+      (unless (and (org-clocking-p) (equal org-clock-hd-marker original-marker)
+                   (= start (float-time org-clock-start-time)))
+        (user-error "The running clock changed. Open review again")))
     (pcase choice
-      (?y (let ((inc (or (lr-track--incident 'away) (lr-track--incident-open 'away))))
-            (setf (plist-get (cdr inc) :keep) t))
-          t)
-      (?s (lr-track--pick-and-clock))
-      (?o (org-clock-out) (not (org-clocking-p)))
-      (?e (let ((end (lr-track--read-date-time "End the running clock" (float-time) nil start)))
+      ((or ?y (and ?r (guard (not (or gap end)))))
+       (let ((inc (or (lr-track--incident 'away) (lr-track--incident-open 'away))))
+         (setf (plist-get (cdr inc) :keep) t))
+       (null gap))
+      (?r (if gap
+              (lr-track--backfill-pending lr-track--checkin-since gap)
             (org-clock-out nil nil (seconds-to-time end))
-            (unless (org-clocking-p)
-              (lr-track--backfill-pending end))))
+            (unless (org-clocking-p) (lr-track--backfill-pending end))))
+      (?s (and (lr-track--pick-and-clock) (null gap)))
+      (?o (org-clock-out) (not (or gap (org-clocking-p))))
       (?z (setq lr-track--snooze-until (+ (float-time) lr-track-snooze-seconds))
           nil)
       (_ nil))))
@@ -1720,7 +1821,7 @@ token -- \"<N>m\" with N>=1, or \"now\" -- so it round-trips through
     (concat
      (format "Backfill %s to %s\n %s reviewed" (lr-track--date-time start) (lr-track--date-time now)
              (lr-track--fmt-dur (/ (- cursor start) 60.0)))
-     (cond (previewing (concat ", " (propertize (concat "typing " (lr-track--fmt-dur (/ (- preview-end cursor) 60.0)))
+     (cond (previewing (concat ", " (propertize (concat "proposed " (lr-track--fmt-dur (/ (- preview-end cursor) 60.0)))
                                                 'face 'lr-track-backfill-preview)))
            (invalid (concat ", " (propertize "invalid end time" 'face 'lr-track-backfill-invalid)))
            (t ""))
@@ -1806,18 +1907,18 @@ token -- \"<N>m\" with N>=1, or \"now\" -- so it round-trips through
                 (string-join parts ", "))))))
 
 (defun lr-track--tl-nowline (model preview-end invalid)
-  "The now line: what THIS prompt is filling, and where the typed answer lands."
+  "Show the current selection and the local dates of its proposed range."
   (let ((label (plist-get model :label)) (cursor (plist-get model :cursor)))
     (concat
      (propertize "now: " 'face 'shadow)
-     (if label (concat (propertize label 'face 'lr-track-backfill-task) " ") "")
      (cond
       ((and preview-end (> preview-end cursor))
        (format "%s to %s (%s)" (lr-track--date-time cursor) (lr-track--date-time preview-end)
                (lr-track--fmt-dur (/ (- preview-end cursor) 60.0))))
       (invalid (propertize "that time is not in range" 'face 'lr-track-backfill-invalid))
       (label (format "from %s, until when?" (lr-track--date-time cursor)))
-      (t (format "pick what you were doing from %s onward" (lr-track--date-time cursor)))))))
+      (t (format "pick what you were doing from %s onward" (lr-track--date-time cursor))))
+     (when label (concat "  " (propertize label 'face 'lr-track-backfill-task))))))
 
 (defun lr-track--tl-footer (model)
   "Scrub help row for the until-when prompt: the LIVE fine/coarse step sizes and
@@ -1885,16 +1986,16 @@ delete a pre-existing side window it merely happened to land in."
               lr-track--tl-last-sig nil)
         (lr-track--tl-render lr-track--tl-model nil nil)))))
 
-(defun lr-track--tl-update (cursor segments label)
-  "Advance the gauge to CURSOR with SEGMENTS logged and LABEL as the current task."
+(defun lr-track--tl-update (cursor segments label &optional default)
+  "Advance the gauge to CURSOR with SEGMENTS and preview LABEL through DEFAULT."
   (when lr-track--tl-model
-    (setq lr-track--tl-model
-          (plist-put (plist-put (plist-put (plist-put lr-track--tl-model :cursor cursor)
-                                           :segments segments)
-                                :label label)
-                     :width (lr-track--tl-width (lr-track--tl-window)))
+    (setf (plist-get lr-track--tl-model :cursor) cursor
+          (plist-get lr-track--tl-model :segments) segments
+          (plist-get lr-track--tl-model :label) label
+          (plist-get lr-track--tl-model :default) default
+          (plist-get lr-track--tl-model :width) (lr-track--tl-width (lr-track--tl-window))
           lr-track--tl-last-sig nil)
-    (lr-track--tl-render lr-track--tl-model nil nil)))
+    (lr-track--tl-render lr-track--tl-model default nil)))
 
 (defun lr-track--tl-end ()
   "Tear down the gauge.  Delete ONLY a window this module created; if we ever landed
@@ -1912,12 +2013,14 @@ in a foreign window, restore its previous buffer instead of deleting it."
   (when (and lr-track--tl-model (minibufferp) (buffer-live-p (get-buffer lr-track--tl-buffer-name)))
     (with-demoted-errors "lr-track timeline: %S"
       (let* ((s (string-trim (minibuffer-contents)))
+             (empty (string-empty-p s))
              (cursor (plist-get lr-track--tl-model :cursor))
              (now (plist-get lr-track--tl-model :now))
-             (tm (and (> (length s) 0) (lr-track--parse-when s cursor now)))
-             (valid (and (numberp tm) (> tm cursor)))
-             (invalid (and (> (length s) 0) (not valid)))
-             (sig (cond ((= (length s) 0) 'idle) (valid (round tm)) (t 'invalid))))
+             (tm (if empty (plist-get lr-track--tl-model :default)
+                   (lr-track--parse-when s cursor now)))
+             (valid (and (numberp tm) (> (lr-track--clock-minutes cursor tm) 0)))
+             (invalid (and (not empty) (not valid)))
+             (sig (cond (valid tm) (invalid 'invalid) (t 'idle))))
         (unless (equal sig lr-track--tl-last-sig)
           (setq lr-track--tl-last-sig sig)
           (lr-track--tl-render lr-track--tl-model (and valid tm) invalid))))))
@@ -1961,10 +2064,13 @@ RET, C-g, self-insert, C-a/C-e/C-k and history (M-p/M-n) all fall through.")
 (defun lr-track--read-until (cursor now &optional segments label default action)
   "Read an end in (CURSOR, NOW] for LABEL after completed SEGMENTS.
 Empty input returns DEFAULT.  ACTION describes the empty-input action."
-  (let ((prompt (format "%s until when? Date/time, duration or arrows. RET = %s. "
-                        (or label "Activity") (or action "keep clock running")))
-        (lr-track--scrub-range (list cursor now default)))
-    (when lr-track--tl-model (lr-track--tl-update cursor segments label))
+  (let* ((label (or label "activity"))
+         (action (or action (if default (format "use %s" (lr-track--date-time default))
+                              "keep clock running")))
+         (prompt (format "End %s from %s (latest %s). Arrows or type. RET confirms. Blank RET to %s. "
+                         label (lr-track--date-time cursor) (lr-track--date-time now) action))
+         (lr-track--scrub-range (list cursor now default)))
+    (lr-track--tl-update cursor segments label default)
     (catch 'ok
       (while t
         (let ((s (string-trim
@@ -1983,17 +2089,14 @@ Empty input returns DEFAULT.  ACTION describes the empty-input action."
                          (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time now)))
                 (sit-for 1.3)))))))))
 
-(defun lr-track--choose-end (cursor limit segments label default action)
-  "Choose how to end LABEL within the range from CURSOR to LIMIT."
-  (lr-track--tl-update cursor segments label)
-  (pcase (car (read-multiple-choice
-               (format "%s from %s. " label (lr-track--date-time cursor))
-               `((?r ,action "use this time")
-                 (?d "choose end in Org" "open the Org date picker")
-                 (?a "adjust duration" "use the timeline or enter a duration"))))
-    (?r default)
-    (?d (lr-track--read-date-time "End time" limit (or default limit) cursor))
-    (?a (lr-track--read-until cursor limit segments label default action))))
+(defun lr-track--read-clock-end (start task action)
+  "Use the timeline to select an end for TASK, with ACTION on empty input."
+  (let ((now (float-time)))
+    (unwind-protect
+        (progn
+          (lr-track--tl-begin start now)
+          (lr-track--read-until start now nil task nil action))
+      (lr-track--tl-end))))
 
 (defun lr-track--backfill (since &optional until progress)
   "Review SINCE through UNTIL (or now), one confirmed segment at a time.
@@ -2020,7 +2123,7 @@ with the next unreviewed time after logging or skipping each segment."
                        (action (cond (skip (format "skip to %s" (lr-track--date-time default)))
                                      (default (format "log to %s" (lr-track--date-time default)))
                                      (t (format "clock in from %s" (lr-track--date-time cursor)))))
-                       (end (lr-track--choose-end cursor now ordered (car task) default action)))
+                       (end (lr-track--read-until cursor now ordered (car task) default action)))
                   (cond
                    ((null end)
                     (when (lr-track--clock-task-from task cursor) (throw 'finish t)))
@@ -2031,75 +2134,59 @@ with the next unreviewed time after logging or skipping each segment."
             t))
       (lr-track--tl-end))))
 
-(defun lr-track--read-date-time (prompt latest &optional default after)
-  "Read a historical date in Org, at or before LATEST and after AFTER if set."
-  (let ((org-read-date-prefer-future nil)
-        (suggested (or default latest))
-        time)
-    (while (progn
-             (setq time (float-time (org-read-date t t nil prompt (seconds-to-time suggested))))
-             (or (> (lr-track--clock-minutes latest time) 0)
-                 (and after (<= (lr-track--clock-minutes after time) 0))))
-      (setq prompt (format "Select %sby %s" (if after (format "after %s and " (lr-track--date-time after)) "")
-                           (lr-track--date-time latest))))
-    time))
-
-;;;###autoload
-(defun lr-track-backfill ()
-  "Choose an activity and add a closed interval using Org's date picker."
-  (interactive)
-  (require 'org-clock)
-  (let ((lr-track--resolving t))
-    (when-let* ((task (lr-track--pick-task "Add past time to which activity? ")))
-      (let* ((latest (if (lr-track--clocking-p) (float-time org-clock-start-time) (float-time)))
-             (start (lr-track--read-date-time "Start time" (- latest 60.0)))
-             (end (lr-track--read-date-time "End time" latest latest start)))
-        (lr-track--log-task-interval task start end)))))
-
-(defun lr-track--backfill-pending (since)
-  "Review the gap from SINCE, preserving progress if the review is interrupted."
+(defun lr-track--backfill-pending (since &optional until)
+  "Review from SINCE through UNTIL or now, preserving interrupted progress."
   (setq lr-track--checkin-since since
+        lr-track--checkin-until until
         lr-track--pending-checkin-context 'review
         lr-track--last-close nil)
   (lr-track--modeline-refresh)
-  (lr-track--backfill since nil (lambda (cursor) (setq lr-track--checkin-since cursor))))
+  (lr-track--backfill since until (lambda (cursor) (setq lr-track--checkin-since cursor))))
 
 (defun lr-track--checkin-idle (_context)
-  "Offer to review pending time or pick a task to clock into now."
-  (let ((since (lr-track--gap-start))
-        (now (float-time)))
-    (if (and since (>= (- now since) 60.0))
-        (pcase (car (read-multiple-choice
-                     (format "Review time from %s? " (lr-track--date-time since))
-                     '((?r "pick an activity" "label the gap from the time shown")
-                       (?n "clock in now" "pick a task starting now")
-                       (?a "add past time" "choose an activity and dates in Org")
-                       (?d "dismiss" "clear this reminder")
-                       (?z "later" "leave the check-in pending"))))
-          (?r (lr-track--backfill-pending since))
-          (?n (lr-track--pick-and-clock))
-          (?a (lr-track-backfill) nil)
-          (?d t))
-      (lr-track--pick-and-clock t))))
+  "Offer review even when there is no pending reminder."
+  (let* ((now (float-time))
+         (limit (or lr-track--checkin-until now))
+         (known (or (lr-track--gap-start)
+                    (and (bound-and-true-p org-clock-out-time) (float-time org-clock-out-time))))
+         (since (if (and known (<= known limit)) known (- limit 3600.0))))
+    (pcase (car (lr-track--read-checkin-choice
+                 (if lr-track--checkin-until
+                     (format "Review time from %s to %s? " (lr-track--date-time since) (lr-track--date-time limit))
+                   (format "Review time from %s? " (lr-track--date-time since)))
+                 '((?r "review" "choose an activity and use the clock picker")
+                   (?n "clock in now" "pick a task starting now")
+                   (?d "dismiss" "clear this reminder")
+                   (?z "later" "leave the check-in pending"))))
+      (?r (if (> (lr-track--clock-minutes since limit) 0)
+              (if lr-track--checkin-until (lr-track--backfill-pending since limit)
+                (lr-track--backfill-pending since))
+            (message "Less than a minute to review.") nil))
+      (?n (when (lr-track--pick-and-clock)
+            (lr-track--bound-pending-review (float-time org-clock-start-time))
+            (null lr-track--checkin-until)))
+      (?d t))))
 
 ;;;###autoload
 (defun lr-track-checkin (&optional context)
-  "Review the pending reminder or the current clock, or pick a task.
-With a prefix argument, add past time using `lr-track-backfill'."
-  (interactive "P")
+  "Offer to review the current clock or recent time."
+  (interactive)
   (require 'org-clock)
+  (lr-track--disarm-automatic-checkin)
   (let ((lr-track--resolving t))
-    (if (and context (not (symbolp context)))
-        (lr-track-backfill)
-      (when (if (lr-track--clocking-p)
-                (lr-track--checkin-clocked context)
-              (lr-track--checkin-idle (or context lr-track--pending-checkin-context)))
-        (setq lr-track--away-pending nil
-              lr-track--last-close nil
-              lr-track--checkin-since nil
-              lr-track--pending-checkin-context nil)
-        (lr-track--modeline-refresh)
-        (force-mode-line-update t)))))
+    (when (if (lr-track--clocking-p)
+              (lr-track--checkin-clocked context)
+            (lr-track--checkin-idle (or context lr-track--pending-checkin-context)))
+      (setq lr-track--away-pending nil
+            lr-track--last-close nil
+            lr-track--checkin-since nil
+            lr-track--checkin-until nil
+            lr-track--pending-checkin-context nil)
+      (lr-track--modeline-refresh)
+      (force-mode-line-update t))))
+
+;;;###autoload
+(defalias 'lr-track-backfill #'lr-track-checkin)
 
 ;;;; modeline
 
@@ -2314,8 +2401,17 @@ and flush the in-progress episode.  Narrow, never blocks or signals."
   (when (boundp 'doom-before-reload-hook)
     (remove-hook 'doom-before-reload-hook #'lr-track--teardown)))
 
+(defun lr-track--recover-on-startup ()
+  "Run crash recovery before the automatic review can read input."
+  (let ((lr-track--resolving t))
+    (ignore-errors (lr-track--recover))))
+
 (defun lr-track--enable ()
-  (setq lr-track--generation (1+ lr-track--generation))
+  (setq lr-track--generation (1+ lr-track--generation)
+        lr-track--pending-checkin-context nil
+        lr-track--checkin-since nil
+        lr-track--checkin-until nil)
+  (lr-track--disarm-automatic-checkin)
   (lr-track--reap-timers)
   (lr-track--focus-change)
   ;; crash detection: snapshot the previous session's state, then arm ours
@@ -2331,16 +2427,17 @@ and flush the in-progress episode.  Narrow, never blocks or signals."
         lr-track--last-state nil lr-track--episode nil lr-track--incidents nil
         lr-track--away-pending nil lr-track--snooze-until nil lr-track--last-close nil)
   ;; close any clock a crashed session left open, after the first frame is up
-  (run-with-idle-timer 5 nil (lambda () (ignore-errors (lr-track--recover))))
-  (when (and lr-track-checkin-on-startup (not (lr-track--clocking-p)))
+  (run-with-idle-timer 5 nil #'lr-track--recover-on-startup)
+  (when lr-track-checkin-on-startup
     (let ((prev-hb (plist-get lr-track--state-prev :heartbeat)))
-      (when (numberp prev-hb)
-        (lr-track--trigger-checkin 'startup prev-hb))))
+      (lr-track--trigger-checkin 'startup (and (numberp prev-hb) prev-hb))))
   (lr-track--schedule 5.0))
 
 (defun lr-track--teardown ()
   (setq lr-track--generation (1+ lr-track--generation))
   (when (timerp lr-track--timer) (cancel-timer lr-track--timer) (setq lr-track--timer nil))
+  (lr-track--disarm-automatic-checkin)
+  (lr-track--drop-automatic-checkin-choice)
   (lr-track--reap-timers)
   (lr-track--remove-seams)
   (lr-track-sense-cleanup)
@@ -2350,7 +2447,7 @@ and flush the in-progress episode.  Narrow, never blocks or signals."
   (when lr-track--state (ignore-errors (lr-track--state-put :clock nil)))
   (setq lr-track--modeline-cache "" lr-track--focused-p t
         lr-track--unfocused-since nil lr-track--pending-checkin-context nil
-        lr-track--checkin-since nil))
+        lr-track--checkin-since nil lr-track--checkin-until nil))
 
 ;;;###autoload
 (define-minor-mode lr-track-mode

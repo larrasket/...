@@ -236,20 +236,18 @@ later minibuffer in the session inherits stray arrow bindings."
 
 (require 'ert-x)
 
-(defun lr-track-scrub-test--drive (keys)
-  "Feed KEYS to `lr-track--read-until' over a 2h window (fine 5m) and return it."
-  (let* ((now 100000.0) (cursor (- now (* 60.0 120))) (start (- cursor 3600.0))
-         (lr-track-timeline nil))            ; no side window under batch
-    (setq lr-track--tl-model
-          (list :start start :now now :cursor cursor :segments nil
-                :label "emails" :width 46 :ascii t))
-    (get-buffer-create lr-track--tl-buffer-name)
+(cl-defun lr-track-scrub-test--drive (keys &key (now 100000.0) (cursor (- now 7200.0)) default inspect)
+  "Feed KEYS to the real prompt and optionally pass its gauge text to INSPECT."
+  (let ((lr-track-timeline nil)             ; no side window under batch
+        (lr-track--tl-model (list :start (- cursor 3600.0) :now now :cursor cursor
+                                  :segments nil :width 46 :ascii t))
+        (lr-track--tl-last-sig nil)
+        (gauge (get-buffer-create lr-track--tl-buffer-name)))
     (unwind-protect
-        (ert-simulate-keys keys
-          (lr-track--read-until cursor now nil "emails"))
-      (setq lr-track--tl-model nil)
-      (when (get-buffer lr-track--tl-buffer-name)
-        (kill-buffer lr-track--tl-buffer-name)))))
+        (prog1 (ert-simulate-keys keys
+                 (lr-track--read-until cursor now nil "emails" default))
+          (when inspect (funcall inspect (with-current-buffer gauge (buffer-string)))))
+      (kill-buffer gauge))))
 
 (defmacro lr-track-scrub-test--near (form expected)
   `(let ((r ,form))
@@ -284,6 +282,29 @@ later minibuffer in the session inherits stray arrow bindings."
      (lr-track-scrub-test--drive
       (vconcat (kbd "4") (kbd "0") (kbd "m") [right] (kbd "RET")))
      (+ cursor (* 60.0 45)))))
+
+(ert-deftest lr-track-scrub-live-arrows-preview-and-confirm-across-midnight ()
+  (let ((cursor (float-time (encode-time 0 0 23 3 12 2026)))
+        (now (float-time (encode-time 0 0 23 7 12 2026)))
+        (wanted (float-time (encode-time 0 0 11 4 12 2026)))
+        (system-time-locale "C"))
+    ;; Over four days, Home selects three hours and Up advances to twelve.
+    (should (= wanted
+               (lr-track-scrub-test--drive
+                (vconcat [home] [up] (kbd "RET")) :cursor cursor :now now
+                :inspect (lambda (gauge)
+                           (should (string-match-p "Dec 03 23:00 to .*Dec 04 11:00" gauge))))))))
+
+(ert-deftest lr-track-scrub-live-blank-ret-previews-the-suggested-time ()
+  (let ((cursor (float-time (encode-time 0 0 23 3 12 2026)))
+        (now (float-time (encode-time 0 0 23 7 12 2026)))
+        (default (float-time (encode-time 0 0 0 4 12 2026)))
+        (system-time-locale "C"))
+    (should (= default
+               (lr-track-scrub-test--drive
+                (kbd "RET") :cursor cursor :now now :default default
+                :inspect (lambda (gauge)
+                           (should (string-match-p "Dec 03 23:00 to .*Dec 04 00:00" gauge))))))))
 
 (ert-deftest lr-track-scrub-live-does-not-leak-into-later-minibuffers ()
   "After a scrub prompt, the shared `minibuffer-local-map' must be untouched."
