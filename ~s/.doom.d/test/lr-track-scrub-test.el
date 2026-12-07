@@ -46,7 +46,7 @@
 
 (ert-deftest lr-track-scrub-steps-across-window-sizes ()
   "FINE/COARSE steps for every window size.  The invariant: fine crosses the
-window in <= ~40 presses, coarse in <= ~12, at 1 minute AND at 40 hours."
+  window in <= ~40 presses, coarse in <= ~12, from a minute through a week."
   (let ((now 100000.0))
     (dolist (case '((1    . (1 . 5))
                     (30   . (1 . 5))
@@ -56,7 +56,9 @@ window in <= ~40 presses, coarse in <= ~12, at 1 minute AND at 40 hours."
                     (480  . (15 . 60))
                     (660  . (30 . 120))
                     (1440 . (60 . 120))
-                    (2400 . (60 . 120))))
+                    (2400 . (60 . 120))
+                    (2880 . (120 . 480))
+                    (10080 . (300 . 1200))))
       (let* ((m (car case))
              (cursor (- now (* 60.0 m)))
              (got (lr-track--scrub-steps cursor now)))
@@ -66,7 +68,7 @@ window in <= ~40 presses, coarse in <= ~12, at 1 minute AND at 40 hours."
   "COARSE must always be an integer multiple of FINE, so a coarse landing is
 also a fine landing and the two grids never fight."
   (let ((now 100000.0))
-    (dolist (m '(1 30 60 120 240 480 660 1440 2400))
+    (dolist (m '(1 30 60 120 240 480 660 1440 2400 2880 10080))
       (let* ((cursor (- now (* 60.0 m)))
              (st (lr-track--scrub-steps cursor now)))
         (should (= 0 (% (cdr st) (car st))))))))

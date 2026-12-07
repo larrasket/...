@@ -63,6 +63,10 @@
 (defvar org-clock-hd-marker)
 (defvar org-clock-start-time)
 (defvar org-clock-current-task)
+(defvar org-clock-in-resume)
+(defvar org-clock-continuously)
+(defvar org-clock-leftover-time)
+(defvar org-clock-auto-clock-resolution)
 (defvar org-clock-out-remove-zero-time-clocks)
 (defvar org-clock-out-removed-last-clock)
 (defvar org-log-into-drawer)
@@ -177,14 +181,13 @@ save-only-by-you behaviour."
 
 (defcustom lr-track-elsewhere-checkin-seconds nil
   "If set, banner-check-in while clocked but OUTSIDE Emacs this long.
-Off by default: the in-Emacs check-in on return (see `lr-track-checkin-on-return')
-is the real interaction; this is the naggier banner version.  A number enables it."
+Use `lr-track-checkin-on-return' to show the reminder inside Emacs.
+A number enables the separate banner."
   :type '(choice (const :tag "Disabled" nil) number))
 
 (defcustom lr-track-checkin-on-return t
-  "When you come back to Emacs after being away/out of it a while, POP an
-in-Emacs check-in: \"still on X? / switch to what you're doing / clock out\",
-and offer to clock into whatever you name.  This is the coach's main interaction."
+  "Show a check-in reminder when you come back to Emacs after an absence.
+Use SPC d j to open the check-in."
   :type 'boolean)
 
 (defcustom lr-track-checkin-after-seconds 180.0
@@ -192,12 +195,12 @@ and offer to clock into whatever you name.  This is the coach's main interaction
   :type 'number)
 
 (defcustom lr-track-checkin-cooldown 300.0
-  "Minimum seconds between return check-ins, so refocusing doesn't nag."
+  "Minimum seconds between new return check-in reminders."
   :type 'number)
 
 (defcustom lr-track-checkin-on-startup t
-  "When Emacs starts (after a prior session), pop the check-in so you account for
-where you've been and clock into what you're doing now.  nil disables it."
+  "Show a check-in reminder at startup after a prior session.
+Use SPC d j to open the check-in."
   :type 'boolean)
 
 (defcustom lr-track-log-activity nil
@@ -205,11 +208,6 @@ where you've been and clock into what you're doing now.  nil disables it."
 CLOCK lines in `lr-track-activity-file'.  OFF by default: time belongs on your
 real tasks (via the check-in), not dumped into a synthetic activity file."
   :type 'boolean)
-
-(defcustom lr-track-backfill-max-seconds 86400.0
-  "Longest away gap (default 24h) the return/startup check-in offers to break
-down.  Beyond this it just offers a plain clock-in, e.g. back after a week."
-  :type 'number)
 
 (defcustom lr-track-snooze-seconds 900.0
   "How long `lr-track-resolve's snooze silences nudges AND auto-close."
@@ -303,8 +301,9 @@ collapse every classification to unknown.")
 
 (defvar lr-track--focused-p t "Non-nil when some frame has focus; defaults t (a shrug counts as focused).")
 (defvar lr-track--unfocused-since nil "Float time Emacs last lost focus, for the return check-in.")
-(defvar lr-track--last-checkin 0.0 "Float time of the last return check-in (cooldown).")
-(defvar lr-track--checkin-since nil "Float time you left, for the check-in's retroactive backfill.")
+(defvar lr-track--last-checkin 0.0 "Float time of the last return check-in reminder.")
+(defvar lr-track--pending-checkin-context nil "Context of the pending check-in reminder.")
+(defvar lr-track--checkin-since nil "Earliest known start time for the pending check-in.")
 
 (defvar lr-track--tick-attention '(:state unknown) "This tick's raw classification.")
 (defvar lr-track--last-state nil "Previous tick's raw state (for hysteresis).")
@@ -354,7 +353,7 @@ even at real idle because the seconds live in the low-order slot."
 
 (defun lr-track--focus-change (&rest _)
   "Recompute `lr-track--focused-p' (`unknown' counts as focused) and, when Emacs
-regains focus after a real absence, trigger the return check-in."
+regains focus after a real absence, queue a return check-in reminder."
   (let ((was lr-track--focused-p))
     (setq lr-track--focused-p
           (and (seq-some (lambda (f) (memq (frame-focus-state f) '(t unknown))) (frame-list)) t))
@@ -365,8 +364,7 @@ regains focus after a real absence, trigger the return check-in."
       (when (and lr-track-checkin-on-return
                  lr-track--unfocused-since
                  (>= (- (float-time) lr-track--unfocused-since) lr-track-checkin-after-seconds))
-        (setq lr-track--checkin-since lr-track--unfocused-since)  ; remember when you left
-        (lr-track--trigger-checkin 'return))
+        (lr-track--trigger-checkin 'return lr-track--unfocused-since))
       (setq lr-track--unfocused-since nil)))))
 
 (defun lr-track-sense-healthy-p ()
@@ -863,6 +861,29 @@ the symbol-functions reaches an installed buffer-local entry."
 (defun lr-track--ts (time) (format-time-string (org-time-stamp-format t t) time))
 (defun lr-track--ts-hm (x) (format-time-string "%H:%M" (if (numberp x) (seconds-to-time x) x)))
 
+(defun lr-track--clock-minutes (start end)
+  "Return elapsed minutes between the Org timestamps for START and END."
+  (- (floor end 60) (floor start 60)))
+
+(defun lr-track--closed-clock-line (start end)
+  "Format a closed Org CLOCK line for START and END."
+  (let ((minutes (lr-track--clock-minutes start end)))
+    (format "CLOCK: %s--%s => %2d:%02d\n"
+            (lr-track--ts (seconds-to-time start))
+            (lr-track--ts (seconds-to-time end))
+            (/ minutes 60) (% minutes 60))))
+
+(defun lr-track--confirm-clock-overlap (start end)
+  "Ask before adding a clock that overlaps START to END in the current file."
+  (require 'org-clock)
+  (let ((org-clock-file-total-minutes 0)
+        (org-clock-report-include-clocking-task nil))
+    (org-with-wide-buffer
+     (org-clock-sum (* 60 (floor start 60)) (* 60 (floor end 60))))
+    (or (zerop org-clock-file-total-minutes)
+        (y-or-n-p (format "%s already clocked in this file. Log over it? "
+                          (lr-track--fmt-dur org-clock-file-total-minutes))))))
+
 (defun lr-track--fmt-dur (mins)
   "Compact human duration for MINS minutes: \"0m\", \"40m\", \"2h\", \"1h15m\"."
   (let* ((m (max 0 (round mins))) (h (/ m 60)) (r (% m 60)))
@@ -871,27 +892,26 @@ the symbol-functions reaches an installed buffer-local entry."
           ((= r 0) (format "%dh" h))
           (t (format "%dh%dm" h r)))))
 
-(defun lr-track--activity-log (state start-float end-float)
+(defun lr-track--activity-log (state start-float end-float &optional confirm-overlap)
   "Append a CLOCK line for the STATE episode START..END under its heading.
-Episodes shorter than a minute are dropped, they round to 0:00 and are just
-state flap, not signal."
+With CONFIRM-OVERLAP, ask before logging over an existing clock in the file.
+Automatic episodes must last at least a minute."
   (require 'org)
-  (when (and start-float end-float (>= (- end-float start-float) 60.0))
+  (when (and start-float end-float
+             (if confirm-overlap (> (lr-track--clock-minutes start-float end-float) 0)
+               (>= (- end-float start-float) 60.0)))
     (let ((heading (capitalize (symbol-name state)))
           (buf (lr-track--activity-buffer)))
       (with-current-buffer buf
-        (org-with-wide-buffer
-         (goto-char (point-min))
-         (when (re-search-forward (format "^\\* %s[ \t]*$" (regexp-quote heading)) nil t)
-           (let* ((mins (/ (- end-float start-float) 60.0))
-                  (line (format "CLOCK: %s--%s =>  %s"
-                                (lr-track--ts (seconds-to-time start-float))
-                                (lr-track--ts (seconds-to-time end-float))
-                                (org-duration-from-minutes mins)))
-                  (org-log-into-drawer "LOGBOOK"))
-             (goto-char (org-log-beginning t))
-             (insert line "\n"))))
-        (lr-track--save-buffer buf)))))
+        (when (or (not confirm-overlap) (lr-track--confirm-clock-overlap start-float end-float))
+          (org-with-wide-buffer
+           (goto-char (point-min))
+           (when (re-search-forward (format "^\\* %s[ \t]*$" (regexp-quote heading)) nil t)
+             (let ((org-log-into-drawer "LOGBOOK"))
+               (goto-char (org-log-beginning t))
+               (insert (lr-track--closed-clock-line start-float end-float)))
+             (lr-track--save-buffer buf)
+             t)))))))
 
 ;;;; nudge core
 
@@ -948,10 +968,6 @@ daily budget + per-category cooldown and charged only when actually delivered."
 
 (defun lr-track--snoozed-p () (and lr-track--snooze-until (< (float-time) lr-track--snooze-until)))
 
-(defun lr-track--safe-to-prompt-p ()
-  (not (or noninteractive (active-minibuffer-window) executing-kbd-macro
-           defining-kbd-macro (> (recursion-depth) 0) lr-track--resolving)))
-
 ;; DESIGN: HID (are you at the machine?) is the source of truth for presence,
 ;; NEVER Emacs focus.  You often work outside Emacs, so "elsewhere" (at the
 ;; machine, not in Emacs) is PRESUMED WORKING, it is never treated as a
@@ -973,8 +989,7 @@ LEFT (away: now minus system idle; slept: now minus gap), never at now.  Notifie
     (when at
       (let ((res (lr-track--autoout at (if (eq state 'slept) 'auto_slept 'auto_idle))))
         (when (and res (memq (plist-get res :action) '(clock-out cancel)))
-          (setq lr-track--last-close (list :task task :marker marker :at (plist-get res :at))
-                lr-track--checkin-since (plist-get res :at)))   ; the gap starts where the clock ended
+          (setq lr-track--last-close (list :task task :marker marker :at (plist-get res :at))))
         (when res
           (lr-track-notify
            2 'clock
@@ -1050,57 +1065,84 @@ re-arms so you get at most one check-in per `lr-track-elsewhere-checkin-seconds'
                                    (or (lr-track--clock-task) "your task")))))
     (lr-track--incident-close 'elsewhere)))
 
-(defun lr-track--maybe-prompt-on-return ()
-  "Tick-side backup to the focus trigger: when you are present in Emacs again and
-there is an unaccounted stretch (an away/slept pending, or a clock the coach just
-auto-closed), run the return check-in so no minute is lost."
+(defun lr-track--maybe-remind-on-return ()
+  "Queue a check-in reminder for an away stretch or a clock the coach auto-closed."
   (when (and lr-track-checkin-on-return
              (memq lr-track--stable-state '(engaged reading))
              (or lr-track--away-pending lr-track--last-close))
-    (when lr-track--away-pending
-      (setq lr-track--checkin-since lr-track--away-pending))   ; remember when you left
-    (lr-track--trigger-checkin 'return)))
+    (lr-track--trigger-checkin
+     'return (or lr-track--away-pending (plist-get lr-track--last-close :at)))))
 
 (defun lr-track--nudge-check ()
   "Run detectors, each contained.  Snooze pauses everything; no clock clears all."
   (cond
    ((not (lr-track--clocking-p))
     (setq lr-track--incidents nil lr-track--away-pending nil)
-    (lr-track--maybe-prompt-on-return))   ; a clock the coach just auto-closed still owes a check-in
+    (lr-track--maybe-remind-on-return))
    ((lr-track--snoozed-p) nil)          ; you asked for quiet, no nudges, no auto-close
    (t
     (dolist (fn '(lr-track--check-away lr-track--check-ceiling lr-track--check-elsewhere))
       (condition-case e (funcall fn) (error (lr-track--log 'nudge (cons fn e)))))
-    (lr-track--maybe-prompt-on-return))))
+    (lr-track--maybe-remind-on-return))))
 
 ;;;; check-in (the coach)
 
-(defun lr-track--trigger-checkin (context)
-  "Schedule the in-Emacs check-in (CONTEXT is `return' or nil), once per cooldown
-and only when safe to prompt.  Runs on a short idle timer so it never fights a
-command in flight."
-  (when (and (>= (- (float-time) lr-track--last-checkin) lr-track-checkin-cooldown)
-             (lr-track--safe-to-prompt-p))
-    (setq lr-track--last-checkin (float-time)
+(defun lr-track--trigger-checkin (context since)
+  "Show a check-in reminder for CONTEXT (`return' or `startup') starting at SINCE.
+Keep the earliest start until the reminder is opened."
+  (cond
+   (lr-track--resolving nil)
+   ((eq lr-track--pending-checkin-context 'review)
+    (setq lr-track--away-pending nil))
+   (lr-track--pending-checkin-context
+    (when (and since (or (not lr-track--checkin-since) (< since lr-track--checkin-since)))
+      (setq lr-track--pending-checkin-context context
+            lr-track--checkin-since since))
+    (setq lr-track--away-pending nil))
+   ((or (eq context 'startup)
+        (and (not (lr-track--snoozed-p))
+             (>= (- (float-time) lr-track--last-checkin) lr-track-checkin-cooldown)))
+    (when (eq context 'return)
+      (setq lr-track--last-checkin (float-time)))
+    (setq lr-track--pending-checkin-context context
+          lr-track--checkin-since since
           lr-track--away-pending nil)
-    (run-with-idle-timer
-     1.0 nil (lambda () (when (lr-track--safe-to-prompt-p)
-                          (ignore-errors (lr-track-checkin context)))))))
-
-(defcustom lr-track-task-cache-ttl 60.0
-  "Seconds the check-in memoizes the agenda task list, so repeated prompts are instant."
-  :type 'number)
+    (lr-track--modeline-refresh)
+    (force-mode-line-update t))))
 
 (defvar lr-track--task-cache nil
-  "Cons (FLOAT-TIME . CANDIDATES) memoizing the agenda task list.")
+  "Task snapshots for closed Org files, keyed by file name.")
 
-(defun lr-track--agenda-files ()
-  "The existing agenda files to search (refresh the vulpea-computed set if we can)."
-  (when (fboundp 'vulpea-agenda-files-update) (ignore-errors (vulpea-agenda-files-update)))
-  (seq-filter #'file-exists-p
-              (cond ((listp org-agenda-files) org-agenda-files)
-                    ((fboundp 'org-agenda-files) (org-agenda-files))
-                    (t nil))))
+(defvar org-roam-directory)
+
+(cl-defstruct lr-track--task
+  heading file tags location line text revision recent)
+
+(defun lr-track--task-files ()
+  "List closed-file search sources independently of the Roam project index."
+  (let ((visited (make-hash-table :test #'equal))
+        (files (org-agenda-files t)))
+    (dolist (root (list org-directory (bound-and-true-p org-roam-directory)))
+      (when (and root (file-readable-p root) (file-directory-p root))
+        (let ((root (file-truename root)))
+          (unless (gethash root visited)
+            (puthash root t visited)
+            (setq files
+                  (nconc files
+                         (directory-files-recursively
+                          root "\\.org\\'" nil
+                          (lambda (dir)
+                            (let ((dir (file-truename dir)))
+                              (when (and (not (gethash dir visited)) (file-readable-p dir))
+                                (puthash dir t visited))))
+                          t)))))))
+    (delete-dups
+     (delq nil
+           (mapcar (lambda (file)
+                     (when-let* ((path (ignore-error file-error (file-truename file)))
+                                 ((not (string-match-p "\\.\\(?:gpg\\|age\\)\\'" (downcase path)))))
+                       path))
+                   files)))))
 
 (defun lr-track--format-candidate (heading file tags width)
   "A citar-style completion string: HEADING left aligned to WIDTH, then the FILE
@@ -1111,55 +1153,169 @@ orderless) can filter by task text, file name, or tag."
           (propertize (file-name-nondirectory (or file "?")) 'face 'completions-annotations)
           (if (and tags (> (length tags) 0)) (concat "  " (propertize tags 'face 'org-tag)) "")))
 
+(defun lr-track--task-at-point (file revision &optional recent)
+  "Describe the Org heading at point in FILE, as of REVISION.
+REVISION is a disk snapshot, or nil for a live buffer."
+  (let ((heading (string-trim (org-get-heading t t t t))))
+    (unless (string-empty-p heading)
+      (make-lr-track--task
+       :heading (substring-no-properties heading) :file file
+       :tags (substring-no-properties (org-make-tag-string (org-get-tags)))
+       :location (if revision (point) (cons (point-marker) (copy-marker (line-end-position))))
+       :line (line-number-at-pos)
+       :text (buffer-substring-no-properties (point) (line-end-position))
+       :revision revision :recent recent))))
+
+(defun lr-track--scan-tasks (file &optional revision)
+  "Return unfinished Org headings in the current buffer for FILE and REVISION."
+  (org-with-wide-buffer
+   (goto-char (point-min))
+   (let ((case-fold-search nil) tasks)
+     (when org-not-done-keywords
+       (while (re-search-forward org-not-done-heading-regexp nil t)
+         (save-excursion
+           (beginning-of-line)
+           (when-let* ((task (lr-track--task-at-point file revision)))
+             (push task tasks)))))
+     (nreverse tasks))))
+
+(defun lr-track--task-file-revision (file)
+  "Return a revision signature for FILE, or nil if it is unavailable."
+  (when-let* ((attributes (file-attributes file))
+              ((string-prefix-p "-" (file-attribute-modes attributes))))
+    (list (file-attribute-modification-time attributes)
+          (file-attribute-status-change-time attributes)
+          (file-attribute-size attributes)
+          (file-attribute-file-identifier attributes))))
+
+(defun lr-track--task-prefilter ()
+  "Return a regexp that closed files with possible TODO entries must match."
+  (unless org-todo-setup-filter-hook
+    (with-temp-buffer
+      (let ((org-inhibit-startup t)) (delay-mode-hooks (org-mode)))
+      (concat org-not-done-heading-regexp "\\|"
+              (org-make-options-regexp '("TODO" "SEQ_TODO" "TYP_TODO" "SETUPFILE"))))))
+
+(defun lr-track--closed-file-tasks (file prefilter)
+  "Return tasks from FILE using a scratch buffer and its current disk revision."
+  (condition-case err
+      (when-let* ((revision (lr-track--task-file-revision file)))
+        (let ((key (cons revision (default-value 'org-todo-keywords)))
+              (entry (gethash file lr-track--task-cache)))
+          (if (equal key (car entry))
+              (cdr entry)
+            (let* ((cacheable t)
+                   (tasks
+                    (with-temp-buffer
+                      (setq default-directory (file-name-directory file))
+                      (insert-file-contents file)
+                      (let ((case-fold-search t))
+                        (when (or (null prefilter) (re-search-forward prefilter nil t))
+                          (goto-char (point-min))
+                          ;; The setup file can change independently of this file.
+                          (setq cacheable (not (re-search-forward (org-make-options-regexp '("SETUPFILE")) nil t)))
+                          (let ((org-inhibit-startup t)) (delay-mode-hooks (org-mode)))
+                          (lr-track--scan-tasks file revision))))))
+              (when (equal revision (lr-track--task-file-revision file))
+                (when cacheable (puthash file (cons key tasks) lr-track--task-cache))
+                tasks)))))
+    (error (lr-track--log 'task-file err) nil)))
+
 (defun lr-track--collect-tasks ()
-  "List of (HEADING FILE TAGS MARKER): recently clocked first, then every TODO
-across the agenda files (via org-ql), de-duplicated by file+heading."
+  "Collect recent headings and unfinished tasks from the configured Org sources."
   (require 'org)
-  (let (out seen)
-    (cl-flet ((add (h f tags mk)
-                (when (and h (stringp h) (markerp mk))
-                  (setq h (substring-no-properties (string-trim h)))
-                  (when (> (length h) 0)
-                    (let ((key (cons f h)))
-                      (unless (member key seen)
-                        (push key seen)
-                        (push (list h f (substring-no-properties (or tags "")) mk) out)))))))
+  (unless lr-track--task-cache
+    (setq lr-track--task-cache (make-hash-table :test #'equal)))
+  (let ((seen (make-hash-table :test #'equal))
+        (open (make-hash-table :test #'equal))
+        (prefilter (lr-track--task-prefilter))
+        out)
+    (cl-flet ((add (task)
+                (when task
+                  (let* ((location (lr-track--task-location task))
+                         (key (cons (lr-track--task-file task)
+                                    (if (consp location) (marker-position (car location)) location))))
+                    (unless (gethash key seen)
+                      (puthash key t seen)
+                      (push task out))))))
       (dolist (m (and (boundp 'org-clock-history) org-clock-history))
         (when (and (markerp m) (marker-buffer m))
           (org-with-point-at m
-            (add (org-get-heading t t t t) (buffer-file-name)
-                 (org-make-tag-string (org-get-tags)) m))))
-      (when (require 'org-ql nil t)
-        (dolist (item (ignore-errors
-                        (org-ql-select (lr-track--agenda-files) '(todo)
-                          :action (lambda () (list (org-get-heading t t t t) (buffer-file-name)
-                                                   (org-make-tag-string (org-get-tags))
-                                                   (point-marker))))))
-          (apply #'add item))))
+            (when (and (derived-mode-p 'org-mode) (org-back-to-heading-or-point-min t))
+              (add (lr-track--task-at-point buffer-file-truename nil t))))))
+      (dolist (buffer (buffer-list))
+        (with-current-buffer (or (buffer-base-buffer buffer) buffer)
+          (when (and buffer-file-truename (derived-mode-p 'org-mode)
+                     (not (gethash buffer-file-truename open)))
+            (puthash buffer-file-truename t open)
+            (dolist (task (lr-track--scan-tasks buffer-file-truename))
+              (add task)))))
+      (dolist (file (lr-track--task-files))
+        (unless (gethash file open)
+          (dolist (task (lr-track--closed-file-tasks file prefilter))
+            (add task)))))
     (nreverse out)))
 
 (defun lr-track--task-candidates ()
-  "Memoized alist of (DISPLAY . (HEADING . MARKER)) for the task picker."
-  (let ((now (float-time)))
-    (if (and lr-track--task-cache (< (- now (car lr-track--task-cache)) lr-track-task-cache-ttl))
-        (cdr lr-track--task-cache)
-      (let* ((raw (lr-track--collect-tasks))
-             (width (if raw (min 60 (apply #'max 20 (mapcar (lambda (r) (string-width (car r))) raw))) 20))
-             (cands (mapcar (lambda (r)
-                              (pcase-let ((`(,h ,f ,tags ,mk) r))
-                                (cons (lr-track--format-candidate h f tags width) (cons h mk))))
-                            raw)))
-        (setq lr-track--task-cache (cons now cands))
-        cands))))
+  "Return an alist of (DISPLAY . (HEADING . TASK)) for the task picker."
+  (let ((tasks (lr-track--collect-tasks))
+        (width 20) (counts (make-hash-table :test #'equal)) candidates)
+    (dolist (task tasks)
+      (setq width (min 60 (max width (string-width (lr-track--task-heading task))))))
+    (dolist (task tasks)
+      (let ((display (lr-track--format-candidate (lr-track--task-heading task)
+                                                 (lr-track--task-file task)
+                                                 (lr-track--task-tags task) width)))
+        (puthash display (1+ (gethash display counts 0)) counts)
+        (push (cons display (cons (lr-track--task-heading task) task)) candidates)))
+    (dolist (candidate candidates)
+      (when (> (gethash (car candidate) counts) 1)
+        (let ((task (cddr candidate)))
+          (setcar candidate
+                  (format "%s  %s:%d" (car candidate)
+                          (abbreviate-file-name (or (lr-track--task-file task) "?"))
+                          (lr-track--task-line task))))))
+    (nreverse candidates)))
+
+(defun lr-track--task-marker (task)
+  "Resolve TASK to a live heading, rejecting a stale selection."
+  (let* ((file (lr-track--task-file task))
+         (location (lr-track--task-location task))
+         (revision (lr-track--task-revision task))
+         marker)
+    (if revision
+        (when (equal revision (lr-track--task-file-revision file))
+          ;; Capture the position before find-file hooks can insert file tags.
+          (let* ((org-mode-hook
+                   (cons (lambda ()
+                           (when (and (equal buffer-file-truename file) (<= location (point-max)))
+                             (setq marker (copy-marker location t))))
+                         org-mode-hook))
+                 (buffer (find-file-noselect file)))
+            (with-current-buffer buffer
+              (cond ((not (and (verify-visited-file-modtime buffer)
+                               (equal revision (lr-track--task-file-revision file))))
+                     (setq marker nil))
+                    ((and (null marker) (not (buffer-modified-p)))
+                     (setq marker (copy-marker location)))))))
+      (when (and (marker-buffer (car location))
+                 (< (marker-position (car location)) (marker-position (cdr location))))
+        (setq marker (car location))))
+    (unless (and marker
+                 (org-with-point-at marker
+                   (and (derived-mode-p 'org-mode) (org-at-heading-p)
+                        (equal (lr-track--task-text task)
+                               (buffer-substring-no-properties (point) (line-end-position))))))
+      (user-error "Task changed during selection. Search again."))
+    marker))
 
 (defun lr-track--create-task (text)
-  "Create a `* TODO TEXT' in the todo file, invalidate the cache, return its marker."
+  "Create a `* TODO TEXT' in the todo file and return its marker."
   (require 'org-clock)
   (let ((file (expand-file-name
                (or (and (boundp '+org-capture-todo-file) +org-capture-todo-file)
                    (and (boundp 'org-default-notes-file) org-default-notes-file)
                    "~/roam/main/life.org"))))
-    (setq lr-track--task-cache nil)
     (with-current-buffer (find-file-noselect file)
       (org-with-wide-buffer
        (goto-char (point-max)) (unless (bolp) (insert "\n"))
@@ -1176,149 +1332,138 @@ across the agenda files (via org-ql), de-duplicated by file+heading."
     ((or "away" "afk" "break" "out") :away)
     (_ nil)))
 
-(defun lr-track--pick-task (prompt &optional no-specials)
-  "Prompt for a task with completion over recent tasks plus all agenda TODOs
-(filter by task text or file name).  Return (LABEL . TARGET): a MARKER for an
-existing task, a :asleep/:away keyword for sleep/away (unless NO-SPECIALS), or,
-only on explicit confirmation, a newly created TODO.  A non-matching typo never
-silently appends a task."
+(defun lr-track--pick-task (prompt &optional no-specials extra-specials)
+  "Prompt for a recent task or an unfinished Org heading.
+Return (LABEL . TARGET), where TARGET is a marker or an action keyword.
+NO-SPECIALS suppresses the default sleep and break actions.  EXTRA-SPECIALS
+is an alist of (LABEL . ACTION) to offer even when NO-SPECIALS is non-nil."
   (let* ((cands (lr-track--task-candidates))
-         (all (if no-specials (mapcar #'car cands)
-                (append (mapcar #'car lr-track--checkin-specials) (mapcar #'car cands))))
+         (specials (append extra-specials (unless no-specials lr-track--checkin-specials)))
+         (recent-p (lambda (candidate) (lr-track--task-recent (cddr candidate))))
+         (all (append (mapcar #'car (seq-take-while recent-p cands))
+                      (mapcar #'car specials)
+                      (mapcar #'car (seq-drop-while recent-p cands))))
          (pick (string-trim (completing-read prompt all nil nil))))
     (when (> (length pick) 0)
-      (let ((sp (unless no-specials
-                  (or (cdr (assoc pick lr-track--checkin-specials)) (lr-track--special-kw pick))))
+      (let ((sp (or (cdr (assoc pick specials)) (unless no-specials (lr-track--special-kw pick))))
             (hit (cdr (assoc pick cands))))
         (cond
          (sp (cons pick sp))
-         (hit (cons (car hit) (cdr hit)))
+         (hit (cons (car hit) (lr-track--task-marker (cdr hit))))
          ((y-or-n-p (format "No matching task. Create a new TODO \"%s\"? " pick))
           (cons pick (lr-track--create-task pick)))
          (t nil))))))
 
 ;;;###autoload
 (defun lr-track-clock-in ()
-  "Clock into a task chosen by searching across all your agenda files.
-Filter the list by task text or by file name.  Selecting a match clocks into it;
-typing a name that matches nothing offers to create a TODO first.  This is the
-same search interface the check-in uses."
+  "Clock into a recent task or unfinished heading in your Org files.
+Search by title, file name, or tag.  An unmatched name offers to create a TODO."
   (interactive)
   (require 'org-clock)
-  (let ((task (lr-track--pick-task "Clock in: " t)))
-    (cond
-     ((null task) (message "lr-track: nothing selected."))
-     ((keywordp (cdr task)) (message "\"%s\" is not a task to clock into." (car task)))
-     (t (org-with-point-at (cdr task) (org-clock-in))
-        (message "Clocked into %s." (car task))))))
-
-(defun lr-track--left-since ()
-  "Best float estimate of when you left: the check-in start, else now minus idle."
-  (or lr-track--checkin-since
-      (let ((s (lr-track-system-idle-seconds)))
-        (if (numberp s) (- (float-time) s) (- (float-time) (lr-track-emacs-idle-seconds))))))
+  (lr-track--pick-and-clock))
 
 (defun lr-track--gap-start ()
-  "Authoritative start of the currently-unaccounted stretch.  Prefer the moment the
-coach last auto-closed a clock (survives laptop sleep, where the idle counters
-reset to ~0 on wake and would otherwise report no gap at all); else fall back to
-when you left."
-  (or (and lr-track--last-close
-           (numberp (plist-get lr-track--last-close :at))
-           (plist-get lr-track--last-close :at))
-      (lr-track--left-since)))
+  "Return a suggested start for reviewing a gap, if one is pending."
+  (or (plist-get lr-track--last-close :at) lr-track--checkin-since))
 
 (defun lr-track--clock-task-from (task since)
-  "Clock into TASK (LABEL . MARKER) as if it had started at SINCE (float) -
-i.e. a running clock backdated to when you actually started.  A :asleep/:away
-TARGET is logged closed instead (you can't be currently asleep and clocking)."
+  "Clock into TASK (LABEL . MARKER) at SINCE, or at the current time if nil."
   (require 'org-clock)
-  (let ((marker (cdr task)))
-    (cond
-     ((keywordp marker) (lr-track--log-task-interval task since (float-time)))
-     ((and marker (marker-buffer marker))
-      (org-with-point-at marker (org-clock-in))
-      (let ((start (seconds-to-time since)))
-        (setq org-clock-start-time start)
-        (when (and (markerp org-clock-marker) (marker-buffer org-clock-marker))
-          (with-current-buffer (marker-buffer org-clock-marker)
-            (org-with-wide-buffer
-             (goto-char org-clock-marker) (beginning-of-line)
-             (when (re-search-forward "\\(CLOCK: \\)\\(\\[[^]]+\\]\\)" (line-end-position) t)
-               (replace-match (format-time-string (org-time-stamp-format t t) start) t t nil 2))))))
-      (message "Clocked into %s, running since %s (%dm so far)." (car task)
-               (lr-track--ts-hm since) (max 0 (round (/ (- (float-time) since) 60.0))))))))
+  (let ((marker (cdr task))
+        (org-clock-in-resume nil)
+        (org-clock-continuously nil)
+        (org-clock-leftover-time nil)
+        (org-clock-auto-clock-resolution nil))
+    (unless (and (markerp marker) (marker-buffer marker))
+      (user-error "Task moved or was closed. Pick it again"))
+    (org-with-point-at marker
+      (when (or (null since) (lr-track--confirm-clock-overlap since (float-time)))
+        (org-clock-in nil (and since (seconds-to-time since)))
+        (org-clocking-p)))))
 
 (defun lr-track--log-task-interval (task start-float end-float)
   "Log a completed interval START..END for TASK (LABEL . TARGET).  A marker TARGET
 gets a CLOCK line in its LOGBOOK; a :asleep/:away keyword logs to activity.org -
 its one legitimate use, since sleep/away time has no task home."
   (require 'org)
-  (let ((target (cdr task))
-        (mins (max 0 (round (/ (- end-float start-float) 60.0)))))
-    (cond
-     ((memq target '(:asleep :away))
-      (lr-track--activity-log (if (eq target :asleep) 'asleep 'away) start-float end-float)
-      (message "Logged %s to activity: %s to %s (%dm)." (car task)
-               (lr-track--ts-hm start-float) (lr-track--ts-hm end-float) mins))
-     ((and (markerp target) (marker-buffer target))
-      (with-current-buffer (marker-buffer target)
-        (org-with-wide-buffer
-         (goto-char target)
-         (let ((line (format "CLOCK: %s--%s =>  %s"
-                             (lr-track--ts (seconds-to-time start-float))
-                             (lr-track--ts (seconds-to-time end-float))
-                             (org-duration-from-minutes (/ (- end-float start-float) 60.0))))
-               (org-log-into-drawer "LOGBOOK"))
-           (goto-char (org-log-beginning t))
-           (insert line "\n"))))
-      (message "Logged %s: %s to %s (%dm)." (car task)
-               (lr-track--ts-hm start-float) (lr-track--ts-hm end-float) mins)))))
-
-(defun lr-track--pick-and-clock-from (prompt since)
-  "Pick a task and clock into it starting at SINCE (float; nil or ~now = start now).
-A :asleep/:away pick is logged closed, never left as a running clock."
-  (let ((task (lr-track--pick-task prompt)))
-    (when task
-      (cond
-       ((keywordp (cdr task))
-        (if (and since (< since (- (float-time) 30.0)))
-            (lr-track--log-task-interval task since (float-time))
-          (message "%s isn't something to clock right now." (car task))))
-       ((and since (< since (- (float-time) 30.0)))
-        (lr-track--clock-task-from task since))
-       (t (org-with-point-at (cdr task) (org-clock-in))
-          (message "Clocked into %s." (car task)))))))
+  (let ((target (cdr task)))
+    (when (cond
+           ((memq target '(:asleep :away))
+            (lr-track--activity-log (if (eq target :asleep) 'asleep 'away) start-float end-float t))
+           ((and (markerp target) (marker-buffer target))
+            (with-current-buffer (marker-buffer target)
+              (when (lr-track--confirm-clock-overlap start-float end-float)
+                (org-with-wide-buffer
+                 (goto-char target)
+                 (let ((org-log-into-drawer "LOGBOOK"))
+                   (goto-char (org-log-beginning t))
+                   (insert (lr-track--closed-clock-line start-float end-float))))
+                t)))
+           (t (user-error "Task moved or was closed. Pick it again")))
+      (message "Logged %s from %s to %s (%s)." (car task)
+               (lr-track--date-time start-float) (lr-track--date-time end-float)
+               (lr-track--fmt-dur (lr-track--clock-minutes start-float end-float)))
+      t)))
 
 (defun lr-track--pick-and-clock ()
   "Pick a task and clock into it now."
-  (lr-track--pick-and-clock-from "What are you working on? (pick recent or type new): " nil))
+  (when-let* ((task (lr-track--pick-task "Clock in now (search tasks): " t)))
+    (lr-track--clock-task-from task nil)))
 
 (defun lr-track--checkin-clocked (_context)
-  "You are back with a clock running.  Account for the time you were away: it was
-this task, or something else.  Every minute is attributed, none dropped.  The
-split is the moment you left, so the task and the next activity never overlap."
+  "Show the running clock and ask what to do with it."
   (let* ((task (or (lr-track--clock-task) "your task"))
-         (gap-start (lr-track--left-since))
-         (gap-min (max 0 (round (/ (- (float-time) gap-start) 60.0))))
+         (start (float-time org-clock-start-time))
          (choice (car (read-multiple-choice
-                       (format "The last %dm (since %s): still \"%s\"? "
-                               gap-min (lr-track--ts-hm gap-start) task)
-                       '((?y "yes, this task" "keep those minutes on this task, stay clocked in")
-                         (?e "something else" "end this task here, then say what you were doing")
-                         (?o "this task, and stop" "keep those minutes on it, then clock out now")
-                         (?z "ask later" "remind me in a bit"))))))
-    (setq lr-track--away-pending nil lr-track--checkin-since nil)
+                       (format "%s has been running since %s. " task (lr-track--date-time start))
+                       '((?y "keep running" "leave this clock running")
+                         (?s "switch now" "pick a task, then end this clock and start the next")
+                         (?o "stop now" "clock out at the current time")
+                         (?e "end earlier" "choose this clock's end time and review the rest")
+                         (?z "later" "leave the check-in pending"))))))
     (pcase choice
       (?y (let ((inc (or (lr-track--incident 'away) (lr-track--incident-open 'away))))
             (setf (plist-get (cdr inc) :keep) t))
-          (message "Kept %dm on %s." gap-min task))
-      (?e (lr-track--autoout gap-start 'manual)     ; end this task the moment you left
-          (lr-track--backfill gap-start))            ; account every minute since then
-      (?o (require 'org-clock) (org-clock-out) (message "Clocked out of %s." task))
+          t)
+      (?s (lr-track--pick-and-clock))
+      (?o (org-clock-out) (not (org-clocking-p)))
+      (?e (let ((end (lr-track--read-date-time "End the running clock" (float-time) nil start)))
+            (org-clock-out nil nil (seconds-to-time end))
+            (unless (org-clocking-p)
+              (lr-track--backfill-pending end))))
       (?z (setq lr-track--snooze-until (+ (float-time) lr-track-snooze-seconds))
-          (message "Will ask again in %d min." (round (/ lr-track-snooze-seconds 60.0))))
+          nil)
       (_ nil))))
+
+(defun lr-track--date-time (time)
+  "Display TIME with its local date and minute."
+  (format-time-string "%a %b %d %H:%M" (seconds-to-time time)))
+
+(defun lr-track--day-time (time hour minute &optional day-offset)
+  "Return HOUR:MINUTE on TIME's local date shifted by DAY-OFFSET days."
+  (pcase-let ((`(,_ ,_ ,_ ,day ,month ,year . ,_) (decode-time (seconds-to-time time))))
+    (float-time (encode-time (list 0 minute hour (+ day (or day-offset 0)) month year)))))
+
+(defun lr-track--ascii-digits (text)
+  "Convert Arabic-Indic and Eastern Arabic-Indic digits in TEXT."
+  (mapconcat (lambda (ch)
+               (char-to-string
+                (cond ((<= #x660 ch #x669) (+ ?0 (- ch #x660)))
+                      ((<= #x6f0 ch #x6f9) (+ ?0 (- ch #x6f0)))
+                      (t ch))))
+             text))
+
+(defun lr-track--parse-date-time (input)
+  "Parse YYYY-MM-DD HH:MM as a valid local minute, or return nil."
+  (let ((s (lr-track--ascii-digits (string-trim input))))
+    (when (string-match
+           "\\`\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)[ T]\\([0-9]\\{2\\}\\):\\([0-9]\\{2\\}\\)\\'" s)
+      (let* ((parts (mapcar (lambda (i) (string-to-number (match-string i s))) '(1 2 3 4 5)))
+             (time (pcase-let ((`(,year ,month ,day ,hour ,minute) parts))
+                     (float-time (encode-time (list 0 minute hour day month year))))))
+        (when (equal (replace-regexp-in-string "T" " " s)
+                     (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time time)))
+          time)))))
 
 (defun lr-track--parse-clock (s)
   "Parse S as a wall-clock time (needs a colon or an am/pm suffix) into (H . MM),
@@ -1331,7 +1476,7 @@ or nil.  Bare numbers are NOT clock times here, they are durations."
             ap (match-string 3 s)))
      ((string-match "\\`\\([0-9]\\{1,2\\}\\)\\s-*\\(am\\|pm\\)\\'" s)
       (setq h (string-to-number (match-string 1 s)) mm 0 ap (match-string 2 s))))
-    (when h
+    (when (and h (or (null ap) (<= 1 h 12)))
       (when ap
         (setq h (cond ((and (equal ap "pm") (< h 12)) (+ h 12))
                       ((and (equal ap "am") (= h 12)) 0)
@@ -1339,16 +1484,14 @@ or nil.  Bare numbers are NOT clock times here, they are durations."
       (when (and (<= 0 h 23) (<= 0 mm 59)) (cons h mm)))))
 
 (defun lr-track--clock-on-day (h mm cursor now)
-  "Float time for H:MM on CURSOR's day, rolled to the next day if that would land at
-or before CURSOR.  Returns nil unless it sits in (CURSOR, NOW]."
-  (let ((d (decode-time (seconds-to-time cursor))))
-    (setf (nth 0 d) 0 (nth 1 d) mm (nth 2 d) h)
-    (let ((t0 (float-time (encode-time d))))
-      (when (<= t0 cursor) (setq t0 (+ t0 86400.0)))
-      (and (> t0 cursor) (<= t0 (+ now 90.0)) (min t0 now)))))
+  "Return the next local H:MM after CURSOR in the window ending at NOW."
+  (let ((time (lr-track--day-time cursor h mm)))
+    (when (<= time cursor)
+      (setq time (lr-track--day-time cursor h mm 1)))
+    (and (> time cursor) (<= time (+ now 90.0)) (min time now))))
 
 (defun lr-track--duration-minutes (s)
-  "Minutes (float) for a duration like 90, 90m, 1h, 1h30, 1h30m, 1.5h, 2:15; else nil."
+  "Return minutes for a duration like 90m, 1h30, 1.5h or 2:15, or nil."
   (let ((s (replace-regexp-in-string "[+ \t]" "" s)))
     (cond
      ;; H:MM written as a duration (2:15 = 135m); clock times are routed away earlier
@@ -1365,15 +1508,16 @@ or before CURSOR.  Returns nil unless it sits in (CURSOR, NOW]."
      (t nil))))
 
 (defun lr-track--parse-when (input cursor now)
-  "Turn INPUT into an absolute float time.  A wall-clock time (\"15:30\", \"3:30pm\",
-\"3pm\") is read on CURSOR's day; anything else is a duration from CURSOR (\"90\",
-\"90m\", \"1h\", \"1h30\", \"1.5h\").  \"now\" is now.  Returns a float or nil."
-  (let ((s (downcase (string-trim input))))
+  "Parse INPUT as a dated time, next local clock time, or duration from CURSOR.
+For example, use \"2026-12-05 15:30\", \"3:30pm\", \"90m\", or \"now\" for NOW."
+  (let* ((s (downcase (lr-track--ascii-digits (string-trim input))))
+         (date (lr-track--parse-date-time (upcase s)))
+         (hm (lr-track--parse-clock s)))
     (cond
      ((string-empty-p s) nil)
      ((member s '("now" "n")) now)
-     ((lr-track--parse-clock s)
-      (let ((hm (lr-track--parse-clock s))) (lr-track--clock-on-day (car hm) (cdr hm) cursor now)))
+     (date (and (< cursor date) (<= date now) date))
+     (hm (lr-track--clock-on-day (car hm) (cdr hm) cursor now))
      (t (let ((mins (lr-track--duration-minutes s)))
           (and mins (> mins 0) (min now (+ cursor (* 60.0 mins)))))))))
 
@@ -1394,16 +1538,17 @@ on the fine grid and a coarse landing is always a fine landing.")
 
 (defun lr-track--scrub-steps (cursor now)
   "Return (FINE . COARSE) step minutes for the REMAINING span (CURSOR, NOW].
-Keyed off `now - cursor', NOT the whole gauge window, so fine control does not
-collapse on a late segment.  Fine crosses the span in <= ~40 presses at every
-width from 1 minute to 40 hours; coarse in <= ~12."
-  (let* ((m (max 1.0 (/ (- now cursor) 60.0)))
-         (last (1- (length lr-track--scrub-ladder)))
-         (fi (or (cl-position-if (lambda (s) (<= (/ m s) 40))
-                                 lr-track--scrub-ladder)
-                 last)))
-    (cons (nth fi lr-track--scrub-ladder)
-          (nth (min last (+ fi 2)) lr-track--scrub-ladder))))
+Choose fine steps from the time that remains, and scale multi-day jumps
+by rounding to hours.  Coarse landings also land on the fine grid."
+  (let ((minutes (max 1.0 (/ (- now cursor) 60.0))))
+    (if (> minutes (* 40 60))
+        (let ((fine (* 60 (ceiling (/ minutes (* 40 60))))))
+          (cons fine (* 4 fine)))
+      (let* ((last (1- (length lr-track--scrub-ladder)))
+             (index (cl-position-if (lambda (step) (<= (/ minutes step) 40))
+                                    lr-track--scrub-ladder)))
+        (cons (nth index lr-track--scrub-ladder)
+              (nth (min last (+ index 2)) lr-track--scrub-ladder))))))
 
 (defun lr-track--scrub-target (d0 step dir m minfloor)
   "The next STEP multiple strictly past duration D0 in DIR (+1/-1), clamped to
@@ -1415,10 +1560,10 @@ parks at M."
               (* step (1- (ceiling (/ d0 step)))))))
     (max minfloor (min m (float d)))))
 
-(defun lr-track--scrub-string (contents kind cursor now)
+(defun lr-track--scrub-string (contents kind cursor now &optional default)
   "Given the current minibuffer CONTENTS, return the new minibuffer string after
 a scrub key KIND (`fine-' `fine+' `coarse-' `coarse+' `home' `end') in the
-window (CURSOR, NOW].
+window (CURSOR, NOW].  Start from DEFAULT or NOW when the input is empty.
 
 Pure: no minibuffer, no side effects.  Result is always exactly one canonical
 token -- \"<N>m\" with N>=1, or \"now\" -- so it round-trips through
@@ -1428,8 +1573,7 @@ token -- \"<N>m\" with N>=1, or \"now\" -- so it round-trips through
          (fine (car st)) (coarse (cdr st))
          (minf (min (float fine) m))
          (s (string-trim (or contents "")))
-         ;; adopt whatever is already typed; empty/unparseable seeds from `now'
-         (base (or (and (> (length s) 0) (lr-track--parse-when s cursor now)) now))
+         (base (or (lr-track--parse-when s cursor now) default now))
          (d0 (max 0.0 (min m (/ (- base cursor) 60.0)))))
     (if (eq kind 'end)
         "now"
@@ -1540,13 +1684,11 @@ token -- \"<N>m\" with N>=1, or \"now\" -- so it round-trips through
          (previewing (and preview-end (> preview-end cursor)))
          (left (if previewing (- now preview-end) (- now cursor))))
     (concat
-     (format "Backfill %s to %s (%s)   " (lr-track--ts-hm start) (lr-track--ts-hm now)
-             (lr-track--fmt-dur (/ (- now start) 60.0)))
-     (propertize (concat "logged " (lr-track--fmt-dur (/ (- cursor start) 60.0)))
-                 'face 'lr-track-backfill-fill)
+     (format "Backfill %s to %s\n %s reviewed" (lr-track--date-time start) (lr-track--date-time now)
+             (lr-track--fmt-dur (/ (- cursor start) 60.0)))
      (cond (previewing (concat ", " (propertize (concat "typing " (lr-track--fmt-dur (/ (- preview-end cursor) 60.0)))
                                                 'face 'lr-track-backfill-preview)))
-           (invalid (concat ", " (propertize "typing ?" 'face 'lr-track-backfill-invalid)))
+           (invalid (concat ", " (propertize "invalid end time" 'face 'lr-track-backfill-invalid)))
            (t ""))
      "   "
      (propertize (concat "left " (lr-track--fmt-dur (/ left 60.0)))
@@ -1571,18 +1713,32 @@ token -- \"<N>m\" with N>=1, or \"now\" -- so it round-trips through
         (setq t0 (+ t0 (* step-min 60)))))
     (nreverse res)))
 
+(defun lr-track--tl-day-ticks (start end width)
+  "Return midnight ticks spaced to fit a multi-day axis of WIDTH columns."
+  (let ((stride (max 1 (ceiling (/ (- end start) (* 86400.0 (/ width 6))))))
+        (offset (if (= start (lr-track--day-time start 0 0)) 0 1))
+        ticks)
+    (let ((time (lr-track--day-time start 0 0 offset)))
+      (while (<= time end)
+        (push (cons time t) ticks)
+        (cl-incf offset stride)
+        (setq time (lr-track--day-time start 0 0 offset))))
+    (nreverse ticks)))
+
 (defun lr-track--tl-axis (model)
   "The two axis rows (labels, ticks), or nil when the window is too narrow."
   (let* ((start (plist-get model :start)) (now (plist-get model :now))
          (w (plist-get model :width)) (ascii (plist-get model :ascii)) (total (- now start)))
     (when (>= w 40)
-      (let* ((step (lr-track--tl-tick-step total w))
-             (ticks (lr-track--tl-ticks start now step))
+      (let* ((days (>= total 86400.0))
+             (ticks (if days (lr-track--tl-day-ticks start now w)
+                      (lr-track--tl-ticks start now (lr-track--tl-tick-step total w))))
              (lvec (make-vector w ?\s)) (tvec (make-vector w ?\s)) (ls nil) (ts nil))
         (dolist (tk ticks)
           (let* ((tm (car tk)) (hourp (cdr tk))
                  (col (min (1- w) (lr-track--tl-col tm start total w)))
-                 (lbl (lr-track--ts-hm tm))
+                 (lbl (if days (format-time-string "%m-%d" (seconds-to-time tm))
+                        (lr-track--ts-hm tm)))
                  (lstart (max 0 (min (- w (length lbl)) col))))
             (aset tvec col (lr-track--tl-glyph (if hourp :hour :half) ascii))
             (push (list col hourp) ts)
@@ -1603,7 +1759,7 @@ token -- \"<N>m\" with N>=1, or \"now\" -- so it round-trips through
     (if (null segs) (propertize "done: nothing yet" 'face 'shadow)
       (let* ((parts (mapcar (lambda (seg)
                               (format "%s %s to %s %s" (nth 0 seg)
-                                      (lr-track--ts-hm (nth 1 seg)) (lr-track--ts-hm (nth 2 seg))
+                                      (lr-track--date-time (nth 1 seg)) (lr-track--date-time (nth 2 seg))
                                       (lr-track--fmt-dur (/ (- (nth 2 seg) (nth 1 seg)) 60.0))))
                             segs))
              (maxw (max 20 (- (plist-get model :width) 0)))
@@ -1623,11 +1779,11 @@ token -- \"<N>m\" with N>=1, or \"now\" -- so it round-trips through
      (if label (concat (propertize label 'face 'lr-track-backfill-task) " ") "")
      (cond
       ((and preview-end (> preview-end cursor))
-       (format "%s to %s (%s)" (lr-track--ts-hm cursor) (lr-track--ts-hm preview-end)
+       (format "%s to %s (%s)" (lr-track--date-time cursor) (lr-track--date-time preview-end)
                (lr-track--fmt-dur (/ (- preview-end cursor) 60.0))))
       (invalid (propertize "that time is not in range" 'face 'lr-track-backfill-invalid))
-      (label (format "from %s, until when?" (lr-track--ts-hm cursor)))
-      (t (format "pick what you were doing from %s onward" (lr-track--ts-hm cursor)))))))
+      (label (format "from %s, until when?" (lr-track--date-time cursor)))
+      (t (format "pick what you were doing from %s onward" (lr-track--date-time cursor)))))))
 
 (defun lr-track--tl-footer (model)
   "Scrub help row for the until-when prompt: the LIVE fine/coarse step sizes and
@@ -1635,7 +1791,7 @@ the keys.  Kept plain ASCII and arrow-free on purpose (the whole file is)."
   (let* ((cursor (plist-get model :cursor)) (now (plist-get model :now))
          (st (lr-track--scrub-steps cursor now)))
     (propertize
-     (format "Left/Right %s   Up/Down %s   Home shortest   End now   RET log"
+     (format "Left/Right %s   Up/Down %s   Home shortest   End range end"
              (lr-track--fmt-dur (car st)) (lr-track--fmt-dur (cdr st)))
      'face 'shadow)))
 
@@ -1734,14 +1890,13 @@ in a foreign window, restore its previous buffer instead of deleting it."
 
 ;;;; the until-when prompt (with the live gauge)
 
+(defvar lr-track--scrub-range nil "Start, end and default for the active time prompt.")
+
 (defun lr-track--scrub (kind)
   "Rewrite the minibuffer with the scrubbed end for KIND.  Thin wrapper over the
 pure `lr-track--scrub-string'; the existing post-command hook repaints."
-  (when (and lr-track--tl-model (minibufferp))
-    (let ((new (lr-track--scrub-string (minibuffer-contents)
-                                       kind
-                                       (plist-get lr-track--tl-model :cursor)
-                                       (plist-get lr-track--tl-model :now))))
+  (when (and lr-track--scrub-range (minibufferp))
+    (let ((new (apply #'lr-track--scrub-string (minibuffer-contents) kind lr-track--scrub-range)))
       (delete-minibuffer-contents)
       (insert new))))
 
@@ -1769,13 +1924,12 @@ pure `lr-track--scrub-string'; the existing post-command hook repaints."
   "Minibuffer overlay for the until-when prompt.  Composed OVER the live map, so
 RET, C-g, self-insert, C-a/C-e/C-k and history (M-p/M-n) all fall through.")
 
-(defun lr-track--read-until (cursor now &optional segments label)
-  "Read when an activity that started at CURSOR ended: a wall-clock time or a
-duration, both in (CURSOR, NOW].  Empty input returns nil, meaning you are STILL
-doing it now.  Re-prompts on anything unparseable or out of range.  When the gauge
-is up, SEGMENTS (logged so far) and LABEL (the current task) drive the live view."
-  (let ((prompt (format "  until when? (%s, 40m, or arrows to scrub; RET = still on it) "
-                        (lr-track--ts-hm now))))
+(defun lr-track--read-until (cursor now &optional segments label default action)
+  "Read an end in (CURSOR, NOW] for LABEL after completed SEGMENTS.
+Empty input returns DEFAULT.  ACTION describes the empty-input action."
+  (let ((prompt (format "%s until when? Date/time, duration or arrows. RET = %s. "
+                        (or label "Activity") (or action "keep clock running")))
+        (lr-track--scrub-range (list cursor now default)))
     (when lr-track--tl-model (lr-track--tl-update cursor segments label))
     (catch 'ok
       (while t
@@ -1783,96 +1937,125 @@ is up, SEGMENTS (logged so far) and LABEL (the current task) drive the live view
                   (minibuffer-with-setup-hook
                       (lambda ()
                         (when lr-track--tl-model
-                          (add-hook 'post-command-hook #'lr-track--tl-post-command nil t)
-                          ;; Overlay the scrub keys OVER the live minibuffer map,
-                          ;; per-minibuffer.  `use-local-map' + `make-composed-keymap'
-                          ;; never mutates the shared `minibuffer-local-map', so the
-                          ;; bindings die with this minibuffer and never leak.
-                          (use-local-map
-                           (make-composed-keymap lr-track--scrub-map
-                                                 (current-local-map)))))
+                          (add-hook 'post-command-hook #'lr-track--tl-post-command nil t))
+                        (use-local-map
+                         (make-composed-keymap lr-track--scrub-map (current-local-map))))
                     (read-string prompt)))))
-          (if (string-empty-p s) (throw 'ok nil)
+          (if (string-empty-p s) (throw 'ok default)
             (let ((tm (lr-track--parse-when s cursor now)))
-              (if (and (numberp tm) (> tm cursor))
+              (if (and (numberp tm) (> (lr-track--clock-minutes cursor tm) 0))
                   (throw 'ok tm)
-                (message "Give a clock time like %s, a duration like 40m, or RET if still on it."
-                         (lr-track--ts-hm now))
+                (message "Enter a time in range, e.g. %s or 40m."
+                         (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time now)))
                 (sit-for 1.3)))))))))
 
-(defun lr-track--backfill (since &optional _total-mins)
-  "Walk the untracked stretch from SINCE to now, oldest first, with NO minute math.
-For each activity you name, say UNTIL WHEN it ran (a clock time like 15:30, or a
-duration like 40m); press RET to mean you are STILL doing it now, which leaves a
-running clock (backdated to when it started) and ends the walk.  Each closed
-segment is logged and the cursor advances, so segments are contiguous and never
-overlap.  A live gauge in a side window shows the whole stretch, what is filled,
-and a preview as you type.  Type a new name at any prompt to create a fresh TODO."
-  (let ((cursor since) (now (float-time)) (segments nil))
+(defun lr-track--backfill (since &optional until progress)
+  "Review SINCE through UNTIL (or now), one confirmed segment at a time.
+Without UNTIL, an ongoing task can start a running clock.  Call PROGRESS
+with the next unreviewed time after logging or skipping each segment."
+  (let ((cursor since) (now (or until (float-time))) segments)
     (unwind-protect
         (progn
           (lr-track--tl-begin since now)
-          (catch 'done
-            (while (< cursor (- now 30.0))      ; stop once the gap is essentially filled
-              (lr-track--tl-update cursor (reverse segments) nil)   ; label nil = choosing
-              (let ((task (lr-track--pick-task
-                           (format "From %s onward, what were you doing? (empty = stop) "
-                                   (lr-track--ts-hm cursor)))))
-                (unless task (throw 'done nil))
-                (let ((end (lr-track--read-until cursor now (reverse segments) (car task))))
-                  (if (null end)                ; RET = still doing it now
-                      (progn (lr-track--clock-task-from task cursor) (throw 'done t))
-                    (lr-track--log-task-interval task cursor end)
-                    (push (list (car task) cursor end) segments)
-                    (setq cursor end)))))))
+          (catch 'finish
+            (while (> (lr-track--clock-minutes cursor now) 0)
+              (let* ((ordered (reverse segments))
+                     (task (progn
+                             (lr-track--tl-update cursor ordered nil)
+                             (lr-track--pick-task
+                              (format "Activity from %s (search, or Skip time): "
+                                      (lr-track--date-time cursor))
+                              nil '(("Skip time" . :skip)))))
+                     (target (cdr task)))
+                (unless task (throw 'finish nil))
+                (let* ((skip (eq target :skip))
+                       (default (cond (skip (min now (lr-track--day-time cursor 0 0 1)))
+                                      ((or until (keywordp target)) now)))
+                       (action (cond (skip (format "skip to %s" (lr-track--date-time default)))
+                                     (default (format "log to %s" (lr-track--date-time default)))
+                                     (t (format "clock in from %s" (lr-track--date-time cursor)))))
+                       (end (lr-track--read-until cursor now ordered (car task) default action)))
+                  (cond
+                   ((null end)
+                    (when (lr-track--clock-task-from task cursor) (throw 'finish t)))
+                   ((or skip (lr-track--log-task-interval task cursor end))
+                    (push (list (if skip "Skipped" (car task)) cursor end) segments)
+                    (setq cursor end)
+                    (when progress (funcall progress cursor)))))))
+            t))
       (lr-track--tl-end))))
 
-(defun lr-track--checkin-idle (context)
-  "Check-in flow when no clock is running.  If the coach just auto-closed a clock
-\(away/slept), the stretch since then is UNACCOUNTED: ask where you were and put
-every minute somewhere (the same task across the gap, a split, or explicitly off
-the clock), never dropping it.  Otherwise, on a real return offer a retroactive
-backfill; failing that, just clock in."
-  (let* ((since (lr-track--gap-start))
-         (mins (max 0 (round (/ (- (float-time) since) 60.0)))))
-    (setq lr-track--away-pending nil lr-track--checkin-since nil)
-    (cond
-     ;; a clock the coach auto-closed leaves a real gap we must account for
-     ((and lr-track--last-close (>= mins 1))
-      (let ((task (plist-get lr-track--last-close :task))
-            (marker (plist-get lr-track--last-close :marker)))
-        (setq lr-track--last-close nil)
+(defun lr-track--read-date-time (prompt latest &optional default after)
+  "Read a local date and time at or before LATEST and strictly AFTER, if given."
+  (let ((label (if default
+                   (format "%s (YYYY-MM-DD HH:MM, RET for %s): " prompt (lr-track--date-time default))
+                 (format "%s (YYYY-MM-DD HH:MM): " prompt)))
+        input)
+    (catch 'valid
+      (while t
+        (setq input (string-trim (read-string label input)))
+        (let ((time (if (string-empty-p input) default (lr-track--parse-date-time input))))
+          (if (and time (<= time latest) (or (null after) (< after time)))
+              (throw 'valid time)
+            (setq label (format "Enter a date and time %sby %s: "
+                                (if after (format "after %s and " (lr-track--date-time after)) "")
+                                (lr-track--date-time latest)))))))))
+
+;;;###autoload
+(defun lr-track-backfill ()
+  "Log past activities between two dates you choose, oldest first."
+  (interactive)
+  (require 'org-clock)
+  (let* ((lr-track--resolving t)
+         (now (float-time))
+         (latest (if (lr-track--clocking-p) (float-time org-clock-start-time) now))
+         (start (lr-track--read-date-time "Review from" (- latest 60.0)))
+         (end (lr-track--read-date-time "Review until" latest latest start)))
+    (lr-track--backfill start end)))
+
+(defun lr-track--backfill-pending (since)
+  "Review the gap from SINCE, preserving progress if the review is interrupted."
+  (setq lr-track--checkin-since since
+        lr-track--pending-checkin-context 'review
+        lr-track--last-close nil)
+  (lr-track--modeline-refresh)
+  (lr-track--backfill since nil (lambda (cursor) (setq lr-track--checkin-since cursor))))
+
+(defun lr-track--checkin-idle (_context)
+  "Offer to review pending time or pick a task to clock into now."
+  (let ((since (lr-track--gap-start))
+        (now (float-time)))
+    (if (and since (>= (- now since) 60.0))
         (pcase (car (read-multiple-choice
-                     (format "The last %dm (since %s) had no clock (was \"%s\"). "
-                             mins (lr-track--ts-hm since) task)
-                     '((?s "same task" "you kept doing that task across the gap; clock it")
-                       (?e "something else" "say what you were doing, oldest first")
-                       (?o "off the clock" "genuine downtime, leave it unaccounted")
-                       (?d "ask later" "dismiss for now"))))
-          (?s (if (and (markerp marker) (marker-buffer marker))
-                  (lr-track--clock-task-from (cons task marker) since)
-                (lr-track--backfill since)))
-          (?e (lr-track--backfill since))
-          (?o (message "Left %dm (since %s) off the clock." mins (lr-track--ts-hm since)))
-          (_ nil))))
-     ;; stale pointer with no real gap: nothing to account, just clock in
-     (lr-track--last-close (setq lr-track--last-close nil) (lr-track--pick-and-clock))
-     ((and (memq context '(return startup)) (>= mins 1)
-           (<= (- (float-time) since) lr-track-backfill-max-seconds))
-      (lr-track--backfill since))
-     (t (lr-track--pick-and-clock)))))
+                     (format "Review time from %s? " (lr-track--date-time since))
+                     '((?r "review" "confirm the start time and label the time since then")
+                       (?n "clock in now" "pick a task starting now")
+                       (?d "dismiss" "clear this reminder")
+                       (?z "later" "leave the check-in pending"))))
+          (?r (lr-track--backfill-pending
+               (lr-track--read-date-time "Review from" (- now 60.0) since)))
+          (?n (lr-track--pick-and-clock))
+          (?d t))
+      (lr-track--pick-and-clock))))
 
 ;;;###autoload
 (defun lr-track-checkin (&optional context)
-  "The coach's in-Emacs check-in.  Pops on return to Emacs after an absence, or
-call it (SPC d j) anytime.  If clocked: still-on-it / switch (name what you're
-doing and it clocks you in) / clock-out / snooze.  If not: clock into something."
-  (interactive)
+  "Review the pending reminder or the current clock, or pick a task.
+With a prefix argument, review a past range using `lr-track-backfill'."
+  (interactive "P")
   (require 'org-clock)
   (let ((lr-track--resolving t))
-    (if (lr-track--clocking-p)
-        (lr-track--checkin-clocked context)
-      (lr-track--checkin-idle context))))
+    (if (and context (not (symbolp context)))
+        (lr-track-backfill)
+      (when (if (lr-track--clocking-p)
+                (lr-track--checkin-clocked context)
+              (lr-track--checkin-idle (or context lr-track--pending-checkin-context)))
+        (setq lr-track--away-pending nil
+              lr-track--last-close nil
+              lr-track--checkin-since nil
+              lr-track--pending-checkin-context nil)
+        (lr-track--modeline-refresh)
+        (force-mode-line-update t)))))
 
 ;;;; modeline
 
@@ -1887,22 +2070,18 @@ doing and it clocks you in) / clock-out / snooze.  If not: clock into something.
     (_ "-")))
 
 (defun lr-track--modeline-refresh ()
-  "Write the O(1) modeline cache.  The ONLY writer, run from the modeline phase.
-Quiet by design: when you are engaged/reading (or the state is unknown) it shows
-NOTHING, so org-clock owns the modeline.  It speaks only when it has something
-actionable to say, you drifted elsewhere while clocked, or you're away/asleep."
-  (let* ((state lr-track--stable-state)
-         (since lr-track--stable-since)
-         (mins (and since (max 0 (floor (/ (- (float-time) since) 60.0)))))
-         (ago (if (and mins (> mins 0)) (format " %dm" mins) ""))
-         (clocked (lr-track--clocking-p)))
-    (setq lr-track--modeline-cache
-          (pcase state
-            ;; away/slept while clocked are the only actionable states; elsewhere
-            ;; (working outside Emacs) is presumed fine, so it stays silent.
-            ('away  (if clocked (format " o away%s " ago) ""))
-            ('slept (if clocked " z slept " ""))
-            (_      "")))))               ; engaged/reading/elsewhere/unknown stays silent
+  "Refresh the modeline with a pending reminder or the current clock warning."
+  (setq lr-track--modeline-cache
+        (if lr-track--pending-checkin-context
+            " Check-in pending (SPC d j) "
+          (let* ((since lr-track--stable-since)
+                 (mins (and since (max 0 (floor (/ (- (float-time) since) 60.0)))))
+                 (ago (if (and mins (> mins 0)) (format " %dm" mins) ""))
+                 (clocked (lr-track--clocking-p)))
+            (pcase lr-track--stable-state
+              ('away  (if clocked (format " o away%s " ago) ""))
+              ('slept (if clocked " z slept " ""))
+              (_      ""))))))
 
 ;;;; tick engine
 
@@ -2109,18 +2288,10 @@ and flush the in-progress episode.  Narrow, never blocks or signals."
         lr-track--away-pending nil lr-track--snooze-until nil lr-track--last-close nil)
   ;; close any clock a crashed session left open, after the first frame is up
   (run-with-idle-timer 5 nil (lambda () (ignore-errors (lr-track--recover))))
-  ;; startup check-in: prompt for what you're doing (and account for the gap since
-  ;; Emacs was last alive).  Only after a real prior session; a quick reload has a
-  ;; fresh heartbeat, so its ~0 gap just offers a plain clock-in.
-  (when lr-track-checkin-on-startup
-    (let ((prev-hb (and lr-track--state-prev (plist-get lr-track--state-prev :heartbeat))))
-      (when prev-hb
-        (run-with-idle-timer
-         7 nil
-         (lambda ()
-           (when (and (lr-track--safe-to-prompt-p) (not (lr-track--clocking-p)))
-             (setq lr-track--checkin-since prev-hb)
-             (ignore-errors (lr-track-checkin 'startup))))))))
+  (when (and lr-track-checkin-on-startup (not (lr-track--clocking-p)))
+    (let ((prev-hb (plist-get lr-track--state-prev :heartbeat)))
+      (when (numberp prev-hb)
+        (lr-track--trigger-checkin 'startup prev-hb))))
   (lr-track--schedule 5.0))
 
 (defun lr-track--teardown ()
@@ -2133,7 +2304,9 @@ and flush the in-progress episode.  Narrow, never blocks or signals."
   ;; deliberate disable is not a crash: drop the clock pointer so a later crash
   ;; (while the mode is off) can't trigger recovery of a stale clock.
   (when lr-track--state (ignore-errors (lr-track--state-put :clock nil)))
-  (setq lr-track--modeline-cache "" lr-track--focused-p t))
+  (setq lr-track--modeline-cache "" lr-track--focused-p t
+        lr-track--unfocused-since nil lr-track--pending-checkin-context nil
+        lr-track--checkin-since nil))
 
 ;;;###autoload
 (define-minor-mode lr-track-mode
