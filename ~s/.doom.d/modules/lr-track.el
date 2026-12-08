@@ -1541,8 +1541,8 @@ its one legitimate use, since sleep/away time has no task home."
          (original-marker (and (markerp org-clock-hd-marker) (copy-marker org-clock-hd-marker)))
          (gap (progn (lr-track--bound-pending-review start) lr-track--checkin-until))
          (choice (car (lr-track--read-checkin-choice
-                       (if gap (format "Review time from %s to %s? "
-                                       (lr-track--date-time lr-track--checkin-since) (lr-track--date-time gap))
+                       (if gap (format "Clocked into %s. Review time from %s to %s? "
+                                       task (lr-track--date-time lr-track--checkin-since) (lr-track--date-time gap))
                          (format "Review %s, running since %s? " task (lr-track--date-time start)))
                        `((?r "review" ,(if gap "use the timeline for the earlier gap"
                                          "choose an end on the timeline or keep clocking"))
