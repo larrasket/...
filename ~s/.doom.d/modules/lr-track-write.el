@@ -102,7 +102,7 @@
     (plist-put (copy-sequence target) :marker m)))
 
 (defun lr-track--op-create-label (target)
-  "Create TARGET's plain heading only as part of an explicit write."
+  "Append TARGET's heading and return a marker at the start of the addition."
   (let* ((resolved (lr-track--target-checked target t))
          (buf (lr-track--time-buffer (plist-get target :file))))
     (unless (plist-get resolved :marker)
@@ -110,9 +110,9 @@
         (save-restriction
           (widen)
           (goto-char (point-max))
-          (unless (bolp) (insert "\n"))
-          (insert "\n* " (plist-get target :name) "\n"))))
-    buf))
+          (prog1 (point-marker)
+            (unless (bolp) (insert "\n"))
+            (insert "\n* " (plist-get target :name) "\n")))))))
 
 (defun lr-track--entry-region (pos)
   "(BEG . END) of the entry whose heading is at or above POS: its heading
@@ -128,31 +128,65 @@ line to the next heading of any level."
                     (match-beginning 0)
                   (point-max))))))
 
-(defun lr-track--text-diff (old new)
-  "(OFFSET OLD-MID NEW-MID): how NEW differs from OLD.
-The common prefix (backed up to a line start) and the common suffix are cut;
-OFFSET is where both middles start."
-  (let* ((c (compare-strings old nil nil new nil nil))
-         (p (if (eq c t) (length old) (1- (abs c))))
-         (nl (and (> p 0) (cl-position ?\n old :end p :from-end t)))
-         (p (if nl (1+ nl) 0))
-         (lo (length old))
-         (ln (length new))
-         (cap (- (min lo ln) p))
-         (s 0))
-    (while (and (< s cap) (eq (aref old (- lo s 1)) (aref new (- ln s 1))))
-      (setq s (1+ s)))
-    (list p (substring old p (- lo s)) (substring new p (- ln s)))))
-
 (defun lr-track--ask-in-start-minute-p (at start)
   "Non-nil when AT reads as START's minute or earlier, as a CLOCK stamp does.
 A line from START ending there is 0:00 (org removes it), so it is cancelled,
 never extended into the next minute."
   (< at (+ (lr-track--ask-minute start) 60.0)))
 
+(defun lr-track--insert-log (hd purpose text &optional note)
+  "Write TEXT to HD's drawer for PURPOSE.  Return its undo reference.
+When restoring NOTE after a same-minute switch, reuse the reference held by
+the original clock-in so its own undo can still find the right list item."
+  (org-with-point-at hd
+    (let ((size (buffer-size)))
+      (goto-char (lr-org-log-position purpose))
+      (let* ((created (/= size (buffer-size)))
+             (start (point))
+             (indent (save-excursion
+                       (forward-line -1)
+                       (if (looking-at "[ \t]+") (match-string-no-properties 0) "")))
+             (line (concat indent (string-remove-suffix "\n" text))))
+        (insert-and-inherit line "\n")
+        (let ((ref (or note (list :pos nil :line nil :created nil :purpose purpose))))
+          (setf (plist-get ref :pos) (copy-marker start t)
+                (plist-get ref :line) line
+                (plist-get ref :created) created)
+          ref)))))
+
+(defun lr-track--log-intact-p (ref hd)
+  "Check REF's exact line and its drawer under HD before deletion."
+  (when-let* ((pos (plist-get ref :pos))
+              ((marker-buffer pos))
+              ((eq (marker-buffer pos) (marker-buffer hd))))
+    (org-with-point-at pos
+      (and (bolp)
+           (equal (plist-get ref :line)
+                  (buffer-substring-no-properties (point) (line-end-position)))
+           (let* ((drawer (org-element-lineage (org-element-at-point) '(drawer) t))
+                  (name (and drawer (org-element-property :drawer-name drawer))))
+             (and name (equal (upcase name) (lr-org-log-drawer (plist-get ref :purpose)))))
+           (progn (org-back-to-heading t) (= (point) hd))))))
+
+(defun lr-track--remove-log (ref)
+  "Remove a verified REF in the current buffer or its undo preview."
+  (save-excursion
+    (goto-char (marker-position (plist-get ref :pos)))
+    (delete-region (point) (line-beginning-position 2))
+    (when (plist-get ref :created)
+      (org-remove-empty-drawer-at (point)))))
+
+(defun lr-track--running-note ()
+  "Find the current clock's own intact note, never a nearby lookalike."
+  (cl-loop for record in lr-track--undo-stack
+           thereis (cl-loop for action in (plist-get record :actions)
+                            when (and (eq (plist-get action :type) 'cancel)
+                                      (lr-track--undo-cancel-ok action))
+                            return (plist-get action :note))))
+
 (defun lr-track--ask-clock-in (name marker from note)
-  "Clock into NAME's heading at MARKER, its line running since FROM, with the
-NOTE line right below it.  Return (UNDO-ACTION . BUFFER)."
+  "Clock into NAME at MARKER from FROM and add NOTE to its STATS drawer.
+Return (UNDO-ACTION . BUFFER)."
   (when (lr-track--clocking-p)
     (error "%s is still running" (lr-track--clock-task)))
   (lr-track--clock-task-from (cons name marker) from)
@@ -161,36 +195,15 @@ NOTE line right below it.  Return (UNDO-ACTION . BUFFER)."
                (= (float-time org-clock-start-time) from))
     (error "Clocking into %s did not take" name))
   (let ((buf (marker-buffer org-clock-marker))
-        (stamp (lr-track--ts (seconds-to-time from)))
-        (line nil))
-    (with-current-buffer buf
-      (save-excursion
-        (save-restriction
-          (widen)
-          (goto-char org-clock-marker)
-          (beginning-of-line)
-          (unless (looking-at (concat "\\([ \t]*\\)CLOCK: " (regexp-quote stamp)))
-            (error "The running line of %s is not where org keeps it" name))
-          (setq line (concat (match-string 1) note))
-          (end-of-line)
-          (insert "\n" line))))
-    (cons (list :type 'cancel :buffer buf :start from :stamp stamp :note line
+        (stamp (lr-track--ts (seconds-to-time from))))
+    (org-with-point-at org-clock-marker
+      (beginning-of-line)
+      (unless (looking-at (concat "[ \t]*CLOCK: " (regexp-quote stamp)))
+        (error "The running line of %s is not where org keeps it" name)))
+    (cons (list :type 'cancel :buffer buf :start from :stamp stamp
+                :note (lr-track--insert-log org-clock-hd-marker 'tracker note)
                 :hd (copy-marker org-clock-hd-marker) :name name)
           buf)))
-
-(defun lr-track--note-under-running-line (text)
-  "Put the note TEXT on its own line right below the running clock's line,
-with that line's indentation."
-  (with-current-buffer (marker-buffer org-clock-marker)
-    (save-excursion
-      (save-restriction
-        (widen)
-        (goto-char org-clock-marker)
-        (beginning-of-line)
-        (looking-at "[ \t]*")
-        (let ((indent (match-string 0)))
-          (end-of-line)
-          (insert "\n" indent text))))))
 
 (defun lr-track--op-start (n from tag text)
   "Run (:start N :from FROM :tag TAG :text TEXT); return (ACTION . BUFFER)."
@@ -199,13 +212,8 @@ with that line's indentation."
                             from (lr-track--note-line tag text))))
 
 (defun lr-track--op-end-at (at)
-  "Run (:end-at AT): end the running clock at AT; return (ACTION . BUFFER).
-The action clocks the task in again from its start, its old end
-restored, after deleting the closed line by exact text.  When AT is in the
-start's minute or before it (`lr-track--ask-in-start-minute-p'), the line is
-cancelled instead, as Org removes a 0:00 line, and the `- lr'
-note under it goes first (the action puts it back): a note must not outlive
-its line."
+  "End the running clock at AT and return (ACTION . BUFFER).
+Cancel a zero-minute clock together with its own unedited STATS note."
   (unless (lr-track--clocking-p) (error "No clock runs to end"))
   (lr-track--sync-running-start)
   (let* ((buf (marker-buffer org-clock-marker))
@@ -222,21 +230,15 @@ its line."
                     (widen)
                     (goto-char org-clock-marker)
                     (copy-marker (line-beginning-position))))))
-         ;; the cancel path of `lr-track--autoout', which takes an AT at or
-         ;; before the start (one later in its minute would be stretched to
-         ;; a whole minute): the note goes first, so a LOGBOOK left empty
-         ;; goes with the line, as org cancels it
          (empty (lr-track--ask-in-start-minute-p at start))
-         (note (and empty (lr-track--note-below-running-line)))
-         (note-text (and note (lr-track--delete-note-line note)
-                         (string-trim-left (car note))))
+         (note (and empty (lr-track--running-note)))
          (r (lr-track--autoout (if empty (min at start) at) 'answer))
          (line nil))
     (when (or (not r) (eq (plist-get r :action) 'failed) (lr-track--clocking-p))
       (set-marker bol nil)
-      (when (and note-text (lr-track--clocking-p))
-        (lr-track--note-under-running-line note-text))
       (error "Could not end %s at %s" name (lr-track--ts-hm at)))
+    (when note
+      (org-with-point-at hd (lr-track--remove-log note)))
     (when (and (eq (plist-get r :action) 'clock-out)
                (not (plist-get r :line-removed)))
       (with-current-buffer buf
@@ -250,21 +252,19 @@ its line."
     (unless line (set-marker bol nil))
     (cons (list :type 'reopen :hd hd :heading heading :name name :start start :end end
                 :bol (and line bol) :line line
-                :note note-text :ended-at (plist-get r :at))
+                :note note :ended-at (plist-get r :at))
           buf)))
 
 
 (defun lr-track--op-log (target from to tag text)
-  "Insert a closed interval and its note at the top of the entry's drawer."
+  "Insert a closed interval into LOGBOOK and its note into STATS."
   (unless (> (lr-track--clock-minutes from to) 0)
     (user-error "Choose a range of at least one minute"))
-  (org-with-point-at (plist-get (lr-track--target-checked target) :marker)
-    (goto-char (org-log-beginning t))
-    (let ((indent (save-excursion
-                    (forward-line -1)
-                    (if (looking-at "[ \t]+") (match-string 0) ""))))
-      (insert indent (lr-track--closed-clock-line from to)
-              indent (lr-track--note-line tag text) "\n"))))
+  (let ((hd (plist-get (lr-track--target-checked target) :marker)))
+    (mapcar (lambda (ref)
+              (list :type 'log :buffer (marker-buffer hd) :hd (copy-marker hd) :ref ref))
+            (list (lr-track--insert-log hd 'clock (lr-track--closed-clock-line from to))
+                  (lr-track--insert-log hd 'tracker (lr-track--note-line tag text))))))
 
 (defun lr-track--save-touched (buffers)
   "Save each touched file and surface any failure to the user."
@@ -306,40 +306,43 @@ open line left in the entry, rewrites its start and undo then deletes it."
 
 (defun lr-track--edit-records (ops)
   "Group a set of closed intervals and new headings into one reversible edit."
-  (let (before changes actions success)
+  (let (buffers changes actions appended success)
     (dolist (op ops)
       (let* ((target (lr-track--target-checked (cadr op) t))
              (marker (plist-get target :marker))
              (buf (if marker (marker-buffer marker)
                     (lr-track--time-buffer (plist-get target :file)))))
-        (unless (assq buf before)
-          (with-current-buffer buf
-            (push (cons buf (save-restriction
-                              (widen) (buffer-substring-no-properties (point-min) (point-max))))
-                  before)
-            (setq changes (nconc (prepare-change-group) changes))))))
+        (unless (memq buf buffers)
+          (push buf buffers)
+          (setq changes (nconc (prepare-change-group buf) changes)))))
     (unwind-protect
         (progn
           (activate-change-group changes)
           (dolist (op ops)
             (pcase (car op)
-              (:create-label (lr-track--op-create-label (cadr op)))
-              (:log (apply #'lr-track--op-log (cdr op)))))
-          (dolist (pair before)
-            (with-current-buffer (car pair)
-              (save-restriction
-                (widen)
-                (pcase-let* ((new (buffer-substring-no-properties (point-min) (point-max)))
-                             (`(,offset ,old ,text) (lr-track--text-diff (cdr pair) new))
-                             (beg (+ (point-min) offset)))
-                  (unless (equal old text)
-                    (push (list :type 'replace :buffer (car pair)
-                                :beg (copy-marker beg t) :end (copy-marker (+ beg (length text)))
-                                :old old :new text :label "previous entries restored")
-                          actions))))))
+              (:create-label
+               (when-let* ((beg (lr-track--op-create-label (cadr op)))
+                           (buf (marker-buffer beg)))
+                 (unless (assq buf appended) (push (cons buf beg) appended))))
+              (:log
+               ;; Undo each insertion separately.  A running clock can tick
+               ;; between the two drawers without invalidating either edit.
+               (dolist (a (apply #'lr-track--op-log (cdr op)))
+                 (let ((beg (alist-get (plist-get a :buffer) appended)))
+                   (unless (and beg (>= (plist-get a :hd) beg))
+                     (push a actions)))))))
+          ;; New headings and their contents are one exact-text addition.
+          (dolist (pair appended)
+            (org-with-point-at (cdr pair)
+              (push (list :type 'replace :buffer (car pair) :beg (cdr pair)
+                          :end (copy-marker (point-max)) :old ""
+                          :new (buffer-substring-no-properties (point) (point-max)))
+                    actions)))
           (setq success t))
       (if success (accept-change-group changes) (cancel-change-group changes)))
-    actions))
+    ;; The caller pushes each action onto the undo stack.  Feed it the
+    ;; creation order so a drawer's first entry is the last one removed.
+    (nreverse actions)))
 
 (defun lr-track--execute-plan (ops message)
   "Apply checked OPS and keep one undo record.  Show MESSAGE after success."
@@ -439,17 +442,11 @@ open line left in the entry, rewrites its start and undo then deletes it."
        (eq (marker-buffer org-clock-marker) (plist-get a :buffer))
        (equal (plist-get a :hd) org-clock-hd-marker)
        (= (float-time org-clock-start-time) (plist-get a :start))
-       (with-current-buffer (plist-get a :buffer)
-         (save-excursion
-           (save-restriction
-             (widen)
-             (goto-char org-clock-marker)
-             (beginning-of-line)
-             (and (looking-at (concat "[ \t]*CLOCK: " (regexp-quote (plist-get a :stamp))
-                                      "\\(?:--\\[[^]\n]+\\] => +[0-9]+:[0-9][0-9]\\)?[ \t]*$"))
-                  (= 0 (forward-line 1))
-                  (equal (plist-get a :note)
-                         (buffer-substring-no-properties (point) (line-end-position)))))))))
+       (org-with-point-at org-clock-marker
+         (beginning-of-line)
+         (looking-at-p (concat "[ \t]*CLOCK: " (regexp-quote (plist-get a :stamp))
+                               "\\(?:--\\[[^]\n]+\\] => +[0-9]+:[0-9][0-9]\\)?[ \t]*$")))
+       (lr-track--log-intact-p (plist-get a :note) (plist-get a :hd))))
 
 (defun lr-track--undo-replacement-text (action cancels)
   "Text ACTION will replace after this undo cancels its running clock.
@@ -468,10 +465,10 @@ inside a newly created heading's patch.  Real buffers remain untouched."
         (with-temp-buffer
           (insert source)
           (delay-mode-hooks (org-mode))
-          (let ((left (copy-marker a t)) (right (copy-marker b)))
-            (goto-char clock-pos)
-            (delete-region (line-end-position)
-                           (save-excursion (forward-line 1) (line-end-position)))
+          (let ((left (copy-marker a t)) (right (copy-marker b))
+                (clock (copy-marker clock-pos)))
+            (lr-track--remove-log (plist-get cancel :note))
+            (goto-char clock)
             (delete-region (line-beginning-position) (line-beginning-position 2))
             (org-remove-empty-drawer-at (point))
             (buffer-substring-no-properties left right)))))))
@@ -485,6 +482,9 @@ inside a newly created heading's patch.  Real buffers remain untouched."
         (lr-track--check-buffer (or (plist-get a :buffer)
                                     (marker-buffer (plist-get a :hd))))
         (pcase (plist-get a :type)
+          ('log
+           (unless (lr-track--log-intact-p (plist-get a :ref) (plist-get a :hd))
+             (throw 'why "the clock or note it wrote changed")))
           ('replace
            (let ((b (plist-get a :beg)) (e (plist-get a :end)))
              (unless (and (buffer-live-p (plist-get a :buffer))
@@ -527,7 +527,7 @@ inside a newly created heading's patch.  Real buffers remain untouched."
   "Run reopen action A's line again where it stands; non-nil when it runs.
 Its closed line, still at A's :bol as written, goes back to its open form,
 CLOCK: [START], and org resumes that very line (`org-clock-in-resume'): it
-keeps its place in the LOGBOOK and the note under it, so write then undo
+keeps its place in the LOGBOOK and leaves STATS alone, so write then undo
 gives the bytes back.  nil, with nothing changed, when there is no such
 line, or when another open line in the entry is the one org would resume."
   (let ((bol (plist-get a :bol))
@@ -577,25 +577,18 @@ line, or when another open line in the entry is the one org would resume."
 (defun lr-track--undo-apply (a)
   "Apply undo action A; return the buffers it touched."
   (pcase (plist-get a :type)
+    ('log
+     (org-with-point-at (plist-get a :hd)
+       (lr-track--remove-log (plist-get a :ref)))
+     (list (plist-get a :buffer)))
     ('replace
-     (with-current-buffer (plist-get a :buffer)
-       (save-excursion
-         (save-restriction
-           (widen)
-           (let ((b (marker-position (plist-get a :beg))))
-             (delete-region b (plist-get a :end))
-             (goto-char b)
-             (insert (plist-get a :old))))))
+     (org-with-point-at (plist-get a :beg)
+       (delete-region (point) (plist-get a :end))
+       (insert (plist-get a :old)))
      (list (plist-get a :buffer)))
     ('cancel
-     (with-current-buffer (plist-get a :buffer)
-       (save-excursion
-         (save-restriction
-           (widen)
-           (goto-char org-clock-marker)
-           ;; the note line first, so an emptied drawer goes with the clock
-           (delete-region (line-end-position)
-                          (save-excursion (forward-line 1) (line-end-position))))))
+     (org-with-point-at (plist-get a :hd)
+       (lr-track--remove-log (plist-get a :note)))
      (org-clock-cancel)
      (list (plist-get a :buffer)))
     ('reopen
@@ -612,9 +605,9 @@ line, or when another open line in the entry is the one org would resume."
          (lr-track--clock-task-from (cons (plist-get a :name) (plist-get a :hd)) start))
        (unless (and (lr-track--clocking-p) (= (float-time org-clock-start-time) start))
          (error "%s did not start again" (plist-get a :name)))
-       ;; the note the cancel took with the line comes back under it
-       (when (plist-get a :note)
-         (lr-track--note-under-running-line (plist-get a :note)))
+       (when-let* ((note (plist-get a :note)))
+         (lr-track--insert-log org-clock-hd-marker 'tracker
+                               (string-trim-left (plist-get note :line)) note))
        (let ((end (plist-get a :end)))
          (when (and (numberp end) (> end start))
            (lr-track--advance-clock-line end)))

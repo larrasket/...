@@ -90,20 +90,16 @@
                  (from (ignore-errors (save-match-data (float-time (org-time-string-to-time (match-string 1))))))
                  (to (and (match-string 2)
                           (ignore-errors (save-match-data (float-time (org-time-string-to-time (match-string 2)))))))
-                 (text-end (min (point-max) (1+ (line-end-position))))
+                 (text (match-string-no-properties 0))
                  (task (save-excursion
                          (goto-char pos)
                          (if (re-search-backward "^\\*+ +\\(.*\\)$" nil t)
                              (replace-regexp-in-string "\\`\\(?:TODO\\|DONE\\|KILL\\) +" ""
                                                        (match-string-no-properties 1))
                            "Clock"))))
-            (save-excursion
-              (forward-line 1)
-              (when (looking-at "[ \t]*- lr [^\n]*")
-                (setq text-end (min (point-max) (1+ (line-end-position))))))
             (when from
-              (push (list :file file :pos pos :from from :to to :task task
-                          :text (buffer-substring-no-properties pos text-end)) records))))
+              (push (list :file file :pos pos :from from :to to :task task :text text)
+                    records))))
         (nreverse records)))))
 
 

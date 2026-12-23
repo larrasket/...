@@ -315,22 +315,7 @@
                 (cl-letf (((symbol-function 'org-id-get-create) #'ignore))
                   (apply orig-fun args)))))
 
-;;; Log-note drawer routing
-;; Same result as the old web of :before/:after advices, but without mutating
-;; `org-log-into-drawer' globally (which could leak into unrelated dynamic
-;; scopes).  Org routes clock lines, state/reschedule logs and manual notes all
-;; through `org-store-log-note', tagging each with `org-log-note-purpose':
-;;   - CLOCK lines            -> :LOGBOOK:  (via org-clock-into-drawer)
-;;   - state / reschedule logs -> :STATS:   (via org-log-into-drawer)
-;;   - manual notes (C-c C-z)  -> inline    (the one scoped advice below)
-(setq org-clock-into-drawer "LOGBOOK"
-      org-log-into-drawer   "STATS")
-
-(define-advice org-store-log-note (:around (fn &rest args) salih/route-log-note)
-  "Keep manual notes inline while automatic logs go to the :STATS: drawer."
-  (let ((org-log-into-drawer
-         (if (eq org-log-note-purpose 'note) nil org-log-into-drawer)))
-    (apply fn args)))
+(require 'lr-org-log)
 
 ;;; Org mode hooks
 (add-hook! 'org-mode-hook

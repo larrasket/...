@@ -68,6 +68,82 @@
            (with-current-buffer b (set-buffer-modified-p nil)) (kill-buffer b)))
        (delete-directory dir t))))
 
+(ert-deftest lr-track-org-note-routing-loaded-with-tracker ()
+  (should (advice-member-p 'org-store-log-note@salih/route-log-note 'org-store-log-note))
+  (dolist (case '((note nil) (state "STATS") (reschedule "STATS")))
+    (let ((org-log-note-purpose (car case)))
+      (should (equal (cadr case)
+                     (org-store-log-note@salih/route-log-note
+                      (lambda () org-log-into-drawer)))))))
+
+(ert-deftest lr-track-start-reuses-stats-and-keeps-identical-notes ()
+  (lr-track-test--world
+    (with-current-buffer buf
+      (goto-char (point-min)) (forward-line 1)
+      (insert ":STATS:\n- lr now: started now\n- State change\n:END:\n"
+              ":LOGBOOK:\nCLOCK: [2024-01-01 Mon 08:00]--[2024-01-01 Mon 09:00] =>  1:00\n:END:\n"
+              "** Child\n:STATS:\n- Other\n:END:\n")
+      (setq original (buffer-string)))
+    (lr-track--switch one nil)
+    (with-current-buffer buf
+      (goto-char (point-min))
+      (should (search-forward ":STATS:\n- lr now: started now\n- lr now: started now\n- State change\n:END:" nil t))
+      (should (search-forward ":LOGBOOK:\nCLOCK: " nil t))
+      (forward-line 1)
+      (should (looking-at-p "CLOCK: ")))
+    (lr-track-undo)
+    (should (equal original (with-current-buffer buf (buffer-string))))))
+
+(ert-deftest lr-track-gap-routes-notes-and-clocks-despite-entry-overrides ()
+  (lr-track-test--world
+    (with-current-buffer buf
+      (goto-char (point-min)) (forward-line 1)
+      (insert ":PROPERTIES:\n:LOG_INTO_DRAWER: LOGBOOK\n:END:\n")
+      (setq original (buffer-string)))
+    (lr-track--log-segments (list (list (- now 1200) (- now 600) one)))
+    (with-current-buffer buf
+      (goto-char (point-min))
+      (should (re-search-forward ":STATS:\n[ \t]*- lr gap: [^\n]*\n[ \t]*:END:" nil t))
+      (goto-char (point-min))
+      (should (re-search-forward ":LOGBOOK:\n[ \t]*CLOCK: [^\n]*\n[ \t]*:END:" nil t)))
+    (lr-track-undo)
+    (should (equal original (with-current-buffer buf (buffer-string))))))
+
+(ert-deftest lr-track-separates-clocks-when-org-would-use-the-notes-drawer ()
+  (lr-track-test--world
+    (with-current-buffer buf
+      (goto-char (point-min)) (forward-line 1)
+      (insert ":PROPERTIES:\n:CLOCK_INTO_DRAWER: t\n:END:\n:STATS:\n:END:\n")
+      (setq original (buffer-string)))
+    (lr-track--switch one nil)
+    (org-with-point-at org-clock-marker
+      (should (equal "LOGBOOK" (org-element-property
+                                :drawer-name (org-element-lineage (org-element-at-point) '(drawer) t)))))
+    (lr-track-undo)
+    (should (equal original (with-current-buffer buf (buffer-string))))))
+
+(ert-deftest lr-track-gap-on-running-heading-keeps-both-undo-targets ()
+  (lr-track-test--world
+    (lr-track--switch one nil)
+    (lr-track--log-segments (list (list (- now 1200) (- now 600) one)))
+    (setq now (+ now 120))
+    (lr-track--tick-live-clock)
+    (lr-track-undo)
+    (should (= now (lr-track--running-line-end)))
+    (lr-track-undo)
+    (should-not (org-clocking-p))
+    (should (equal original (with-current-buffer buf (buffer-string))))))
+
+(ert-deftest lr-track-editing-a-gap-note-protects-both-drawers ()
+  (lr-track-test--world
+    (lr-track--log-segments (list (list (- now 1200) (- now 600) one)))
+    (with-current-buffer buf
+      (goto-char (point-min)) (search-forward "- lr gap:") (insert " edit")
+      (let ((edited (buffer-string)))
+        (lr-track-undo)
+        (should (equal edited (buffer-string)))
+        (should lr-track--undo-stack)))))
+
 (ert-deftest lr-track-real-switch-back-undo-same-minute ()
   (lr-track-test--world
     (lr-track--switch one nil)

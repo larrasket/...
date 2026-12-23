@@ -10,6 +10,7 @@
 (require 'cl-lib)
 (require 'seq)
 (require 'org-clock)
+(require 'lr-org-log)
 
 (defgroup lr-track nil
   "Deterministic time tracking on org clocks."
@@ -74,7 +75,8 @@ except when an undo restores it.")
 (defmacro lr-track--with-pristine-org-globals (&rest body)
   "Run BODY with this config's mutated org-clock globals bound to safe values."
   (declare (indent 0) (debug t))
-  `(let ((org-log-into-drawer "LOGBOOK")
+  `(let ((org-clock-into-drawer (lr-org-log-drawer 'clock))
+         (org-log-into-drawer (lr-org-log-drawer 'tracker))
          (org-clock-out-switch-to-state nil)
          (org-clock-rounding-minutes 0)
          (org-clock-idle-time nil)
@@ -232,56 +234,6 @@ never happened.  Kill-emacs passes FORCE.  Nothing at all when
         (lr-track--save-buffer buffer)
         t))))
 
-(defconst lr-track--note-tags
-  '("paint" "kept" "now" "since" "gap" "split" "resumed" "restarted" "ended"
-    "declared" "continued" "away" "sleep" "picked")
-  "The TAGs of the notes lr-track writes, `- lr TAG: TEXT'.")
-
-(defconst lr-track--note-re
-  (concat "[ \t]*- lr " (regexp-opt lr-track--note-tags) ": [^\n]*$")
-  "A note lr-track wrote: its own grammar, never a list item that
-merely starts with `- lr'.")
-
-(defun lr-track--note-below-running-line ()
-  "The `- lr' note right below the running clock's line, or nil.
-As (TEXT . MARKER), MARKER at the note's line start: lr-track wrote it when
-the line started, and it must not outlive the line.  Only a
-line in lr-track's own grammar (`lr-track--note-re') is one: an entry with
-no clock drawer puts the CLOCK line right above the body text."
-  (when (and (markerp org-clock-marker) (marker-buffer org-clock-marker))
-    (with-current-buffer (marker-buffer org-clock-marker)
-      (save-excursion
-        (save-restriction
-          (widen)
-          (goto-char org-clock-marker)
-          ;; only below the running line itself, never below a stale marker
-          (when (and (save-excursion (beginning-of-line)
-                                     (looking-at "[ \t]*CLOCK: "))
-                     (= 0 (forward-line 1))
-                     (looking-at lr-track--note-re))
-            (cons (match-string-no-properties 0) (copy-marker (point)))))))))
-
-(defun lr-track--delete-note-line (note)
-  "Delete NOTE, (TEXT . MARKER) from `lr-track--note-below-running-line'.
-Only when the line at MARKER still reads TEXT exactly; a LOGBOOK it leaves
-empty goes too, as `org-clock-cancel' does.  The marker is freed.  Non-nil
-when the line was deleted."
-  (let ((m (cdr note))
-        (done nil))
-    (when (and (markerp m) (buffer-live-p (marker-buffer m)))
-      (with-current-buffer (marker-buffer m)
-        (save-excursion
-          (save-restriction
-            (widen)
-            (goto-char m)
-            (when (and (bolp) (> (point) (point-min))
-                       (looking-at (concat (regexp-quote (car note)) "$")))
-              (delete-region (1- (point)) (line-end-position))
-              (ignore-errors (org-remove-empty-drawer-at (point)))
-              (setq done t))))))
-    (when (markerp m) (set-marker m nil))
-    done))
-
 (defun lr-track--clock-stood-in-p ()
   "Non-nil while org stands another clock in for the running one.
 `org-with-clock' let-binds `org-clock-marker' and the start time to a
@@ -413,7 +365,10 @@ Neutralize all three rewriters even on buffer-local save hooks."
     (unless (and (markerp marker) (marker-buffer marker))
       (user-error "Task moved or was closed. Pick it again"))
     (org-with-point-at marker
-      (org-clock-in nil (and since (seconds-to-time since)))
+      ;; CLOCK_INTO_DRAWER=t would send clocks to the notes drawer.
+      (cl-letf (((symbol-function 'org-clock-into-drawer)
+                 (lambda () (lr-org-log-drawer 'clock))))
+        (org-clock-in nil (and since (seconds-to-time since))))
       (org-clocking-p))))
 
 (defun lr-track--schedule (interval)
