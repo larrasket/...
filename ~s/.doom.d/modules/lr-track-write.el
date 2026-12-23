@@ -229,7 +229,9 @@ Cancel a zero-minute clock together with its own unedited STATS note."
                   (save-restriction
                     (widen)
                     (goto-char org-clock-marker)
-                    (copy-marker (line-beginning-position))))))
+                    ;; New entries for the same task can be inserted above
+                    ;; this clock when a return review splits its interval.
+                    (copy-marker (line-beginning-position) t)))))
          (empty (lr-track--ask-in-start-minute-p at start))
          (note (and empty (lr-track--running-note)))
          (r (lr-track--autoout (if empty (min at start) at) 'answer))
@@ -405,7 +407,8 @@ open line left in the entry, rewrites its start and undo then deletes it."
              :last-end-before last-end :last-end-after lr-track--last-clock-end))
       (run-hook-with-args
        'lr-track-after-edit-hook
-       (if (and (not err) (assq :start ops)
+       (if (and (not err) (assq :start ops) (not (assq :log ops))
+                (= (nth 2 (assq :start ops)) (lr-track--ask-minute (float-time)))
                 (or (assq :end-at ops) (not (plist-get before :running))))
            'start 'edit)))
     (when err

@@ -18,6 +18,7 @@
 (defvar-local lr-track--paint-choices nil)
 (defvar-local lr-track--paint-origin nil)
 (defvar-local lr-track--paint-day nil)
+(defvar-local lr-track--paint-save nil)
 
 (defconst lr-track--pc
   '((?d . #x64a) (?j . #x62a) (?k . #x646) (?y . #x63a) (?i . #x647)
@@ -208,13 +209,17 @@
   (when (lr-track-day-records from to)
     (user-error "Another clock covers this time. Refresh the day before saving")))
 
+(defun lr-track--segment-ops (segments)
+  "Build the closed clock operations for SEGMENTS."
+  (cl-loop for (a b label) in segments
+           collect (list :log label a b "gap"
+                         (format "assigned %s to %s" (lr-track--ts-hm a)
+                                 (lr-track--ts-hm b)))))
+
 (defun lr-track--log-segments (segments)
   "Record contiguous SEGMENTS with one undo, leaving the current clock alone."
   (let* ((from (caar segments)) (to (cadar (last segments)))
-         (ops (cl-loop for (a b label) in segments
-                       collect (list :log label a b "gap"
-                                     (format "assigned %s to %s" (lr-track--ts-hm a)
-                                             (lr-track--ts-hm b))))))
+         (ops (lr-track--segment-ops segments)))
     (lr-track--validate-gap from to)
     (lr-track--execute-plan ops (format "Logged %s  %s"
                                         (lr-track--range from to)
@@ -285,7 +290,9 @@
                                            (if target (plist-get target :name)
                                              (propertize "Unassigned" 'face 'warning))))))
     (setq header-line-format
-          (list (propertize (if (zerop left) " Ready   RET save all "
+          (list (propertize (if (zerop left)
+                                (if lr-track--paint-save " RET save   Keep current clock "
+                                  " Ready   RET save all ")
                               (format " %s left   " (lr-track--ask-dur left)))
                             'face (if (zerop left) 'success 'warning))
                 (if (< (window-width) 100)
@@ -387,7 +394,8 @@
 
 (defun lr-track-paint-commit ()
   (interactive)
-  (when (lr-track--log-segments (lr-track-paint-segments lr-track--paint-slots))
+  (when (funcall (or lr-track--paint-save #'lr-track--log-segments)
+                 (lr-track-paint-segments lr-track--paint-slots))
     (lr-track-paint-cancel)))
 
 (defvar lr-track-paint-mode-map
@@ -412,17 +420,17 @@
                                      ("Time" 8 nil) ("Task" 50 nil)])
   (hl-line-mode 1))
 
-(defun lr-track-paint (from to)
-  "Draft a split of the gap from FROM to TO."
+(defun lr-track-paint (from to &optional save)
+  "Draft a split of FROM to TO.  Call SAVE with segments only on RET."
   (let* ((origin (current-buffer))
          (day (and (derived-mode-p 'lr-track-day-mode) lr-track--view-day))
          (duration (- to from))
          (step (cond ((<= duration 600) 1) ((<= duration 1800) 5)
                      ((<= duration 3600) 15) ((> duration 43200) 60) (t 30)))
          (slots (lr-track-paint-slots from to step)))
-    (lr-track--view-popup (generate-new-buffer "*Split gap*"))
+    (lr-track--view-popup (generate-new-buffer (if save "*Split away time*" "*Split gap*")))
     (lr-track-paint-mode)
-    (setq lr-track--paint-from from lr-track--paint-to to
+    (setq lr-track--paint-from from lr-track--paint-to to lr-track--paint-save save
           lr-track--paint-origin origin lr-track--paint-day day lr-track--paint-slots slots
           lr-track--paint-choices (seq-take (lr-track--recent) 4)
           lr-track--paint-step step)
