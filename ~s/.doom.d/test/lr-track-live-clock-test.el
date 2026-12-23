@@ -1,25 +1,5 @@
 ;;; lr-track-live-clock-test.el --- tests for the live (write-closed) clock line -*- lexical-binding: t; -*-
 
-;;; Commentary:
-;; The clock line on disk must never lie.
-;;
-;; org writes `CLOCK: [start]' and leaves it open until something closes it.
-;; If you forget, or Emacs dies, that line is a claim with no end -- which is
-;; how 299 intervals in this corpus came to hold 48.9% of all clocked hours.
-;;
-;; The fix is NOT to close it automatically (the owner banned that: "please
-;; never do that. shit should be explicit").  It is to keep it CONTINUOUSLY
-;; CLOSED: the tick advances the trailing stamp while you are actually working,
-;; so the line always reads `CLOCK: [start]--[last-active] => dur'.  Stop
-;; working and it simply stops growing.  Nothing is ever rewritten backwards,
-;; nothing is closed on your behalf, and there is no dangling line to forget.
-;;
-;; Verified against real org before writing any of this (see the probes in the
-;; session log): rewriting a running clock's line in place keeps `org-clocking-p'
-;; true, keeps `org-clock-marker' valid, is idempotent across ticks, and a later
-;; explicit `org-clock-out' correctly EXTENDS the line to the real end time
-;; rather than keeping a stale stamp.
-
 ;;; Code:
 
 (require 'ert)
@@ -233,7 +213,7 @@ dirty org buffer must be left untouched."
         (lr-track-autosave-clock t)
         (saves nil))
     (lr-track-test--clocked t0
-      (lr-track--advance-clock-line (+ t0 1800))          ; real advance -> saves
+      (lr-track--advance-clock-line (+ t0 1800))          ; a real advance saves
       (set-buffer-modified-p nil)
       (cl-letf (((symbol-function 'save-buffer)
                  (lambda (&rest _) (push 'save saves) nil)))
@@ -271,21 +251,44 @@ open and nothing is rewritten."
 
 ;;;; the tick phase: only advance while actually working
 
-(ert-deftest lr-track-live-clock-advances-only-while-working ()
-  "The stamp advances for engaged/reading and STOPS for away/elsewhere/slept.
-That is what makes walking away self-limiting without any clock surgery: the
-line simply stops growing at the last moment the owner was really there."
-  (let ((t0 (- (float-time) 3600)))
+;;;; deterministic: nothing about this laptop moves the line
+
+(ert-deftest lr-track-live-clock-advances-to-now-whatever-the-laptop-does ()
+  "The tick moves the line to the current minute, every time, with the laptop
+idle for an hour, unfocused, or locked: a clock runs from his start to his
+stop wherever he is.  Only the clock and the time are read."
+  (let ((t0 (* 60.0 (floor (- (float-time) 7200) 60)))
+        (real (symbol-function 'float-time)))
     (lr-track-test--clocked t0
-      (let ((lr-track--stable-state 'engaged))
-        (lr-track--tick-live-clock)
-        (should (string-match-p "--\\[" (car (lr-track-test--clock-lines buf)))))
-      ;; capture what engaged wrote, then go away: it must not move
-      (let ((frozen (car (lr-track-test--clock-lines buf))))
-        (dolist (s '(away slept elsewhere))
-          (let ((lr-track--stable-state s))
-            (lr-track--tick-live-clock)
-            (should (equal frozen (car (lr-track-test--clock-lines buf))))))))))
+      (cl-letf (((symbol-function 'float-time)
+                 (lambda (&optional tm) (if tm (funcall real tm) (+ t0 1200.0))))
+                ((symbol-function 'frame-focus-state) (lambda (&rest _) nil))
+                ((symbol-function 'current-idle-time) (lambda () (seconds-to-time 3600))))
+        (lr-track--tick-live-clock))
+      (should (string-match-p "=> +0:20\\'" (car (lr-track-test--clock-lines buf))))
+      (cl-letf (((symbol-function 'float-time)
+                 (lambda (&optional tm) (if tm (funcall real tm) (+ t0 2400.0)))))
+        (lr-track--tick-live-clock))
+      (should (string-match-p "=> +0:40\\'" (car (lr-track-test--clock-lines buf)))))))
+
+(ert-deftest lr-track-live-clock-same-ticks-same-bytes ()
+  "Determinism: the same clock and the same tick times give the same file,
+whatever focus and idle say."
+  (let ((t0 (* 60.0 (floor (- (float-time) 7200) 60)))
+        (real (symbol-function 'float-time))
+        (runs nil))
+    (dolist (focus '(t nil))
+      (lr-track-test--clocked t0
+        (dolist (dt '(600.0 1200.0 1260.0 3000.0))
+          (cl-letf (((symbol-function 'float-time)
+                     (lambda (&optional tm) (if tm (funcall real tm) (+ t0 dt))))
+                    ((symbol-function 'frame-focus-state) (lambda (&rest _) focus))
+                    ((symbol-function 'current-idle-time)
+                     (lambda () (seconds-to-time (if focus 0 9999)))))
+            (lr-track--tick-live-clock)))
+        (push (lr-track-test--clock-lines buf) runs)))
+    (should (equal (nth 0 runs) (nth 1 runs)))
+    (should (string-match-p "=> +0:50\\'" (car (car runs))))))
 
 (provide 'lr-track-live-clock-test)
 ;;; lr-track-live-clock-test.el ends here

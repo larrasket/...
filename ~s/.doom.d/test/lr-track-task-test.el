@@ -19,6 +19,7 @@
   (declare (indent 0))
   `(let* ((root (make-temp-file "lr-track-task-test-" t))
           (org-directory (expand-file-name "org/" root))
+          (lr-track-time-file (expand-file-name "time.org" root))
           (org-roam-directory (expand-file-name "roam/" root))
           (org-agenda-files nil)
           (org-clock-history nil)
@@ -81,7 +82,7 @@
   (skip-unless (and (executable-find "rg") (coding-system-p 'utf-8-hfs-unix)))
   (lr-track-task-test--with-files
     (let* ((file-name-coding-system 'utf-8-hfs-unix)
-           (target (lr-track-task-test--write "café.org" org-directory "* TODO Only once\n")))
+           (target (lr-track-task-test--write (concat "caf" (string #xe9) ".org") org-directory "* TODO Only once\n")))
       (make-symbolic-link target (expand-file-name "alias.org" org-directory))
       (find-file-noselect target)
       (should (equal (lr-track-task-test--headings) '("Only once"))))))

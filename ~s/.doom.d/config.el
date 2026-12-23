@@ -156,22 +156,19 @@
        :desc "List contexts / time"  "l" #'lr-context-list
        :desc "Resume context clock"  "r" #'lr-context-resume-clock
        :desc "Open contexts.org"     "o" #'lr-context-visit
-       :desc "Coach check-in / clock" "j" #'lr-track-checkin))
+       :desc "Time menu"            "j" #'lr-track-checkin))
 
-;;; Attention tracker + accountability coach (lr-track)
-;; Background sensing (HID + Emacs idle + focus) -> engaged/elsewhere/away/slept,
-;; a modeline badge, an org activity log (~/roam/main/activity.org), trustworthy
-;; clocks (auto clock-out on away/sleep, idle subtracted), and nudges when you're
-;; clocked-but-elsewhere.  org-free at load; org loads lazily on first clock.
-(require 'lr-track)
-;; Plain "d X" sequences: a SECOND (:prefix ("d" . "context") ...) block would
-;; recreate the SPC d keymap and wipe the context bindings defined above.
+;;; Org time tracker
+(require 'lr-track-review)
 (map! :leader
-      :desc "Clock in (search)"    "d i" #'lr-track-clock-in
-      :desc "Track status (now)"   "d s" #'lr-track-status
-      :desc "Toggle tracking"      "d t" #'lr-track-mode
-      :desc "Tracker doctor"       "d k" #'lr-track-doctor)
-;; Start the coach a couple seconds after init so the first frame is never blocked.
+      :desc "Start or switch task"  "d i" #'lr-track-clock-in
+      :desc "Previous task"         "d b" #'lr-track-back
+      :desc "Stop clock"            "d x" #'lr-track-stop
+      :desc "Review day"            "d v" #'lr-track-day
+      :desc "Undo time edit"        "d u" #'lr-track-undo
+      :desc "Time status"           "d s" #'lr-track-status
+      :desc "Toggle tracking"       "d t" #'lr-track-mode
+      :desc "Tracker diagnostics"   "d k" #'lr-track-doctor)
 (add-hook 'doom-after-init-hook
           (lambda () (run-with-timer 2 nil (lambda () (lr-track-mode 1)))))
 
