@@ -276,5 +276,62 @@
         (should (= (plist-get (tabulated-list-get-id) :from) from))
         (quit-window t)))))
 
+(ert-deftest lr-track-fresh-start-survives-rescan-and-restart ()
+  (lr-track-test--world
+    (let ((lr-track-mode t) (since now))
+      (setq lr-track--last-clock-end (- now 86400))
+      (lr-track--state-put :running (list :at (- now 3600) :task "Old")
+                           :last-stop lr-track--last-clock-end :pending-from (- now 172800))
+      (lr-track--scan)
+      (lr-track--refresh)
+      (should (timerp lr-track--checkin-pulse-timer))
+      (lr-track-start-fresh)
+      (should-not lr-track--checkin-pulse-timer)
+      (should-not (plist-get (lr-track--context) :gap))
+      (setq lr-track--state (lr-track--read-state) lr-track--summary nil)
+      (should (= since (plist-get lr-track--state :review-since)))
+      (should (= lr-track--last-clock-end (plist-get lr-track--state :last-stop)))
+      (cl-incf now 540)
+      (lr-track--scan)
+      (should-not (plist-get (lr-track--context) :due))
+      (cl-incf now 60)
+      (lr-track--refresh)
+      (should (timerp lr-track--checkin-pulse-timer))
+      (should (= since (plist-get (plist-get (lr-track--context) :gap) :from)))
+      (should (equal original (with-current-buffer buf (buffer-string)))))))
+
+(ert-deftest lr-track-fresh-start-preserves-running-clock-and-renews-alerts ()
+  (lr-track-test--world
+    (setq now (+ (lr-track--day-start now) 3600))
+    (lr-track--execute-plan (list (list :start one (- now 86400) "now" "started now")) "Start")
+    (let ((id (lr-track--clock-id)) (text (with-current-buffer buf (buffer-string))))
+      (should (plist-get (lr-track--context) :reason))
+      (lr-track-start-fresh)
+      (lr-track--scan)
+      (should-not (plist-get (lr-track--context) :due))
+      (should (equal id (lr-track--clock-id)))
+      (should (equal text (with-current-buffer buf (buffer-string))))
+      (cl-incf now 10800)
+      (should (eq 'stale (plist-get (lr-track--context) :reason))))))
+
+(ert-deftest lr-track-day-keeps-previous-time-out-of-quick-fill ()
+  (lr-track-test--world
+    (let* ((day (lr-track--day-start now)) (since (+ day 3600)))
+      (setq now since)
+      (lr-track-start-fresh)
+      (cl-incf now 1200)
+      (save-window-excursion
+        (lr-track-day day)
+        (unwind-protect
+            (progn
+              (should (= since (plist-get (lr-track--day-gap) :from)))
+              (should (equal (get-text-property 0 'face (aref (tabulated-list-get-entry) 3))
+                             'warning))
+              (goto-char (point-min))
+              (should (= since (plist-get (lr-track--day-gap) :to)))
+              (should (equal (get-text-property 0 'face (aref (tabulated-list-get-entry) 3))
+                             'shadow)))
+          (quit-window t))))))
+
 (provide 'lr-track-reminder-test)
 ;;; lr-track-reminder-test.el ends here

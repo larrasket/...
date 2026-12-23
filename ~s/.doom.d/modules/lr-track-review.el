@@ -56,12 +56,20 @@
   (unless (equal id (lr-track--clock-id))
     (user-error "Clock changed. Open the menu again")))
 
+(defun lr-track--restart ()
+  "Return a saved clock only if it still needs review."
+  (let ((saved (plist-get lr-track--state :running))
+        (since (plist-get lr-track--state :review-since)))
+    (and (not (lr-track--clocking-p)) saved
+         (or (not since) (> (plist-get saved :at) since)
+             (>= (or (plist-get saved :start) 0) since))
+         saved)))
+
 (defun lr-track--boundary ()
-  "Last known clock boundary, including a clock saved before restart."
-  (when-let* ((end (or (and (not (lr-track--clocking-p))
-                             (plist-get (plist-get lr-track--state :running) :at))
-                        lr-track--last-clock-end)))
-    (lr-track--ask-minute end)))
+  "Earliest minute to consider after the last clock or a fresh start."
+  (let ((end (or (plist-get (lr-track--restart) :at) lr-track--last-clock-end))
+        (since (plist-get lr-track--state :review-since)))
+    (if end (max (lr-track--ask-minute end) (or since 0)) since)))
 
 (defun lr-track--cache-gaps (now id gaps)
   "Keep unfinished time bounded even after another quick switch."
@@ -74,11 +82,12 @@
   "Find actual holes back to the earliest pending stop, including today."
   (let* ((now (lr-track--ask-minute (float-time)))
          (day (lr-track--day-start now))
-         (base (min day (or (plist-get lr-track--state :pending-from) day)
-                    (or (lr-track--boundary) day)))
          (boundary (lr-track--boundary))
-         (records (lr-track-day-records base now))
-         (rows (lr-track-day-partition records base now))
+         (base (max (or (plist-get lr-track--state :review-since) 0)
+                    (min day (or (plist-get lr-track--state :pending-from) day)
+                         (or boundary day))))
+         (rows (and (< base now)
+                    (lr-track-day-partition (lr-track-day-records base now) base now)))
          (gaps (seq-filter (lambda (r) (eq (plist-get r :kind) 'gap)) rows)))
     ;; A same-minute cancellation need not leave a clock line.  Keep the
     ;; actual stop as the dividing point for the next question.
@@ -114,8 +123,10 @@
          (day (lr-track--day-start now))
          (id (lr-track--clock-id))
          (start (and id (lr-track--ask-minute (cadr id))))
-         (restart (and (null id) (plist-get lr-track--state :running)))
-         (reason (and id (lr-track--reason start now (plist-get lr-track--state :confirmed)
+         (since (plist-get lr-track--state :review-since))
+         (restart (lr-track--restart))
+         (reason (and id (lr-track--reason (max start (or since 0)) now
+                                           (plist-get lr-track--state :confirmed)
                                            (lr-track--heading-limit (car id)))))
          (gaps (lr-track--gaps now id))
          (due (seq-filter #'lr-track--gap-due-p gaps))
@@ -137,6 +148,8 @@
                   (restart (format "%s   last saved %s   No clock running"
                                    (or (plist-get restart :task) "Last clock")
                                    (lr-track--date-time (plist-get restart :at))))
+                  ((and since (equal since (lr-track--boundary)))
+                   (format "No clock running   Reviewing from %s" (lr-track--date-time since)))
                   ((lr-track--boundary)
                    (format "Stopped %s   %s ago" (lr-track--ts-hm (lr-track--boundary))
                            (lr-track--ask-dur (- now (lr-track--boundary)))))
@@ -172,8 +185,11 @@
                                                              (plist-get gap :from))) " unlogged"))
                             (t "Start clock"))))))
     (setq lr-track--header
-          (format "  %s    %s unlogged today    y Time"
-                  (plist-get ctx :title) (lr-track--ask-dur (plist-get ctx :missing))))
+          (format "  %s    %s unlogged %s    y Time"
+                  (plist-get ctx :title) (lr-track--ask-dur (plist-get ctx :missing))
+                  (let ((since (plist-get lr-track--state :review-since)))
+                    (if (and since (> since (lr-track--day-start (plist-get ctx :now))))
+                        (concat "since " (lr-track--ts-hm since)) "today"))))
     (if urgent
         (progn
           (setq lr-track--badge (format " ! %s   SPC d j " reason)
@@ -389,6 +405,20 @@
     (transient--emergency-exit))
   (lr-track--cleanup))
 
+(defun lr-track-start-fresh ()
+  "Clear earlier reminders and start counting from the current minute.
+Keep Org history, the running clock and the undo stack intact."
+  (interactive)
+  (let ((now (lr-track--ask-minute (float-time))))
+    (lr-track--dismiss)
+    (lr-track--state-put :review-since now :pending-from nil :snooze nil
+                         :running (lr-track--running-info))
+    (lr-track--cache-gaps now (lr-track--clock-id) nil)
+    (lr-track--refresh)
+    (unless (equal now (plist-get (lr-track--read-state) :review-since))
+      (user-error "Reminders cleared for this session only. Could not save the cutoff"))
+    (lr-track--ask-say (format "Reviewing time from %s" (lr-track--date-time now)))))
+
 (defun lr-track--open-now (&optional trigger)
   "Open one nonblocking menu.  TRIGGER indicates an automatic question."
   (unless (or transient--prefix (active-minibuffer-window) executing-kbd-macro
@@ -404,7 +434,10 @@
       (when (or (not trigger)
                 (and (not (input-pending-p)) (not (plist-get ctx :quiet))
                      (or (eq trigger 'stopped) (plist-get ctx :due)
-                         (and (eq trigger 'startup) (not (plist-get ctx :id))))))
+                         (and (eq trigger 'startup) (not (plist-get ctx :id))
+                              (>= (- (plist-get ctx :now)
+                                     (or (plist-get lr-track--state :review-since) 0))
+                                  600)))))
         (setq lr-track--menu
               (append ctx (list :auto trigger :window (selected-window) :buffer (current-buffer)
                                 :prev (car (lr-track--recent (car (plist-get ctx :id)))))))

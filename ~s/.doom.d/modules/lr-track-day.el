@@ -488,28 +488,44 @@
                                      ("Duration" 9 nil) ("Activity" 50 nil)])
   (hl-line-mode 1))
 
+(defun lr-track--day-rows (day end since)
+  "Keep historical gaps accessible without counting them as pending.
+Split a gap or overlap crossing SINCE so a quick fill touches only its row."
+  (when (< day end)
+    (let ((records (lr-track-day-records day end)))
+      (cl-loop for row in (lr-track-day-partition records day end)
+               if (and (not (eq (plist-get row :kind) 'logged))
+                       (< (plist-get row :from) since (plist-get row :to)))
+               append (list (plist-put (copy-sequence row) :to since)
+                            (plist-put (copy-sequence row) :from since))
+               else collect row))))
+
 (defun lr-track-day (&optional day from)
   "Show DAY.  Select the interval at FROM or the first gap."
   (interactive)
   (let* ((now (lr-track--ask-minute (float-time)))
          (day (or day (lr-track--day-start now)))
          (end (min now (lr-track--day-next day 1)))
-         (rows (and (< day end) (lr-track-day-partition (lr-track-day-records day end) day end)))
+         (since (or (plist-get lr-track--state :review-since) 0))
+         (rows (lr-track--day-rows day end since))
          (gap 0) (overlap 0) first-gap)
     (when (> day now) (user-error "Already at today"))
     (dolist (r rows)
-      (pcase (plist-get r :kind)
-        ('gap (unless first-gap (setq first-gap r))
-              (cl-incf gap (- (plist-get r :to) (plist-get r :from))))
-        ('overlap (cl-incf overlap (- (plist-get r :to) (plist-get r :from))))))
+      (when (> (plist-get r :to) since)
+        (pcase (plist-get r :kind)
+          ('gap (unless first-gap (setq first-gap r))
+                (cl-incf gap (- (plist-get r :to) (plist-get r :from))))
+          ('overlap (cl-incf overlap (- (plist-get r :to) (plist-get r :from)))))))
     (unless (derived-mode-p 'lr-track-day-mode)
       (lr-track--view-popup (get-buffer-create "*Time day*"))
       (lr-track-day-mode))
     (setq lr-track--view-day day
           header-line-format
           (list (format " %s   " (format-time-string "%a %d %b" (seconds-to-time day)))
-                (propertize (format "%s unlogged" (lr-track--ask-dur gap))
-                            'face (if (zerop gap) 'success 'warning))
+                (cond ((<= end since) (propertize "History" 'face 'shadow))
+                      ((zerop gap) (propertize "No pending gaps" 'face 'success))
+                      (t (propertize (format "%s unlogged" (lr-track--ask-dur gap))
+                                     'face 'warning)))
                 (if (> overlap 0) (propertize (format "   %s overlap" (lr-track--ask-dur overlap))
                                               'face 'error) "")
                 (if (< (window-width) 100)
@@ -522,8 +538,12 @@
                    for label = (mapconcat (lambda (rec) (plist-get rec :task)) records " + ")
                    collect (list r (vector (lr-track--ts-hm from) (lr-track--ts-hm to)
                                            (lr-track--ask-dur (- to from))
-                                           (cond ((not records) (propertize "Unlogged" 'face 'warning))
-                                                 ((cdr records) (propertize label 'face 'error))
+                                           (cond ((not records)
+                                                  (propertize "Unlogged" 'face
+                                                              (if (<= to since) 'shadow 'warning)))
+                                                 ((cdr records)
+                                                  (propertize label 'face
+                                                              (if (<= to since) 'shadow 'error)))
                                                  ((plist-get (car records) :running)
                                                   (propertize (concat label "   running") 'face 'success))
                                                  (t label))))))
@@ -531,7 +551,7 @@
     (lr-track--table-goto
      (or (and from (seq-find (lambda (r) (<= (plist-get r :from) from
                                               (1- (plist-get r :to)))) rows))
-         first-gap (car rows)))))
+         first-gap (and (> since day) (car (last rows))) (car rows)))))
 
 (with-eval-after-load 'evil
   (evil-set-initial-state 'lr-track-paint-mode 'emacs)
