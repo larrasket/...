@@ -272,6 +272,15 @@ when a glyph cannot be shown.)"
 (defface lr-track-backfill-invalid '((t :inherit error))
   "Shown when the typed until-when does not parse or is out of range." :group 'lr-track)
 
+(defface lr-track-checkin-alert
+  '((((class color)) :background "#ff4655" :foreground "#100003" :weight bold)
+    (t :inverse-video t :weight bold))
+  "Bright phase of the pending check-in badge." :group 'lr-track)
+(defface lr-track-checkin-alert-dim
+  '((((class color)) :background "#800019" :foreground "#ffffff" :weight bold)
+    (t :weight bold))
+  "Dark phase of the pending check-in badge." :group 'lr-track)
+
 ;; probe cache tuning
 (defconst lr-track--ioreg-args '("-r" "-c" "IOHIDSystem" "-d" "1" "-w" "0")
   "ioreg args for the HID idle probe.  `-r' is MANDATORY: without it ioreg prints
@@ -322,7 +331,8 @@ collapse every classification to unknown.")
 (defvar lr-track--budget-day nil "Day index the banner budget was last reset for.")
 (defvar lr-track--budget-spent 0 "Banners delivered today.")
 (defvar lr-track--cooldowns nil "Alist (CATEGORY . last-float).")
-(defvar lr-track--modeline-cache "" "O(1) modeline string, written only by the modeline phase.")
+(defvar lr-track--modeline-cache "" "Current tracker badge for the mode line.")
+(defvar lr-track--checkin-pulse-timer nil "Redraw timer for a pending check-in.")
 (defvar lr-track--phase-failures nil "Alist (PHASE . consecutive-failures).")
 
 (defconst lr-track--phases '(sense live-clock heartbeat activity nudge modeline)
@@ -2190,6 +2200,28 @@ with the next unreviewed time after logging or skipping each segment."
 
 ;;;; modeline
 
+(defconst lr-track--checkin-badge
+  (propertize " ! CHECK-IN PENDING  SPC d j " 'face 'lr-track-checkin-alert))
+(defconst lr-track--checkin-badge-dim
+  (propertize lr-track--checkin-badge 'face 'lr-track-checkin-alert-dim))
+
+(defun lr-track--stop-checkin-pulse ()
+  "Stop flashing without changing the check-in itself."
+  (when lr-track--checkin-pulse-timer
+    (cancel-timer lr-track--checkin-pulse-timer)
+    (setq lr-track--checkin-pulse-timer nil)))
+
+(defun lr-track--pulse-checkin ()
+  "Alternate the badge colors while keeping the shortcut readable."
+  (if (and (bound-and-true-p lr-track-mode) lr-track--pending-checkin-context)
+      (progn
+        (setq lr-track--modeline-cache
+              (if (eq lr-track--modeline-cache lr-track--checkin-badge)
+                  lr-track--checkin-badge-dim
+                lr-track--checkin-badge))
+        (force-mode-line-update t))
+    (lr-track--stop-checkin-pulse)))
+
 (defun lr-track--modeline-string () lr-track--modeline-cache)
 
 (defun lr-track--state-glyph (state)
@@ -2202,9 +2234,16 @@ with the next unreviewed time after logging or skipping each segment."
 
 (defun lr-track--modeline-refresh ()
   "Refresh the modeline with a pending reminder or the current clock warning."
+  (if (and (bound-and-true-p lr-track-mode) lr-track--pending-checkin-context)
+      (unless lr-track--checkin-pulse-timer
+        (setq lr-track--checkin-pulse-timer
+              (run-with-timer 0.65 0.65 #'lr-track--pulse-checkin)))
+    (lr-track--stop-checkin-pulse))
   (setq lr-track--modeline-cache
         (if lr-track--pending-checkin-context
-            " Check-in pending (SPC d j) "
+            (if (eq lr-track--modeline-cache lr-track--checkin-badge-dim)
+                lr-track--checkin-badge-dim
+              lr-track--checkin-badge)
           (let* ((since lr-track--stable-since)
                  (mins (and since (max 0 (floor (/ (- (float-time) since) 60.0)))))
                  (ago (if (and mins (> mins 0)) (format " %dm" mins) ""))
@@ -2381,6 +2420,7 @@ and flush the in-progress episode.  Narrow, never blocks or signals."
 
 (defun lr-track--reap-timers ()
   "Cancel any timer whose function name starts with lr-track (belt + braces)."
+  (lr-track--stop-checkin-pulse)
   (dolist (tm (append timer-list timer-idle-list))
     (let ((fn (timer--function tm)))
       (when (and (symbolp fn) (string-prefix-p "lr-track" (symbol-name fn)))
