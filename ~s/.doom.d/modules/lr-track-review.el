@@ -483,69 +483,54 @@ restore the clock that was running at return, if any."
                             'face 'warning))))))
 
 (defun lr-track--return-actions (ctx)
-  "Offer the displayed range without capturing normal typing on arrival."
-  (let* ((id (plist-get ctx :id))
-         (auto (plist-get ctx :auto))
-         (since (lr-track--ts-hm (plist-get (plist-get ctx :return) :from)))
-         (choices (list
-                   (list (if auto "<f6>" "a") (concat "Task since " since "...") 'since)
-                   (list (if auto "<f7>" "f")
-                         (if id "Log then resume..." "Log only...") 'log-return)
-                   (if id (list (if auto "<f8>" "y") "Keep running" 'confirm)
-                     (list (if auto "<f8>" "i") "Start now..." 'start))
-                   (list (if auto "<f9>" "p") "Split time..." 'split-return))))
-    (append choices
-            (if auto
-                (list (list (if (eq auto 'agenda) "y" "<f10>") "More   SPC d j" 'more))
-              (append (when id '(("i" "Switch now" start) ("e" "Stop earlier..." earlier)
-                                 ("x" "Stop now" stop)))
-                      '(("v" "View day" day))
-                      (and lr-track--undo-stack '(("u" "Undo last edit" undo)))
-                      (list (list "z" (concat "Quiet " (lr-track--ask-dur lr-track-snooze-seconds))
-                                  'quiet)
-                            '("q" "Close" close)))))))
+  "Offer the displayed interval with the same keys in both menus."
+  (let ((id (plist-get ctx :id))
+        (since (lr-track--ts-hm (plist-get (plist-get ctx :return) :from))))
+    (list (list "a" (concat "Task since " since "...") 'since)
+          (list "l" (if id "Log then resume..." "Log only...") 'log-return)
+          (if id '("y" "Keep running" confirm) '("i" "Start now..." start))
+          '("s" "Split time..." split-return))))
 
 (defun lr-track--actions (ctx)
-  (if (plist-get ctx :return)
-      (lr-track--return-actions ctx)
-    (lr-track--regular-actions ctx)))
-
-(defun lr-track--regular-actions (ctx)
-  "Keep automatic reminders off ordinary keys.  Only explicit menus own letters."
-  (let ((id (plist-get ctx :id)) (gap (plist-get ctx :gap))
-        (prev (plist-get ctx :prev)) (auto (plist-get ctx :auto))
-        (restart (plist-get ctx :restart))
-        (quiet (concat "Quiet " (lr-track--ask-dur lr-track-snooze-seconds))))
+  "Prefix automatic answers with C-c so typing never edits a clock."
+  (let* ((auto (plist-get ctx :auto)) (id (plist-get ctx :id))
+         (review (plist-get ctx :return)) (gap (plist-get ctx :gap))
+         (prev (plist-get ctx :prev)) (restart (plist-get ctx :restart))
+         (reason (plist-get ctx :reason))
+         (start (list "i" (if id "Switch now" "Start now") 'start))
+         (log '("l" "Log whole gap" fill)) (split '("s" "Split gap" split))
+         (earlier '("e" "Stop earlier..." earlier)) (confirm '("y" "Keep running" confirm))
+         (day '("v" "View day" day))
+         (quiet (list "z" (concat "Quiet " (lr-track--ask-dur lr-track-snooze-seconds)) 'quiet))
+         (answers (and review (lr-track--return-actions ctx))))
     (if auto
-        (list (list "<f6>" (if id "Switch task" "Start task") 'start)
-              (cond ((plist-get ctx :reason) (list "<f7>" "Stop earlier..." 'earlier))
-                    (gap (list "<f7>" "Fill whole gap" 'fill))
-                    (t (list "<f7>" "View day" 'day)))
-              (cond ((plist-get ctx :reason) (list "<f8>" "Keep running" 'confirm))
-                    (gap (list "<f8>" "Split gap" 'split))
-                    (t (list "<f8>" quiet 'quiet)))
-              (if (eq auto 'agenda) (list "y" "Time menu" 'more)
-                (list "<f9>" "More   SPC d j" 'more)))
-      (delq nil
-            (list (list "i" (if id "Switch task" "Start task") 'start)
-                  (and prev (list "b" (concat (if id "Back to " "Start ")
-                                             (lr-track--short-name prev 20)) 'back))
-                  (and restart (plist-get restart :olp) gap
-                       (= (plist-get gap :from) (lr-track--ask-minute (plist-get restart :at)))
-                       (= (plist-get gap :to) (plist-get ctx :now))
-                       (<= (plist-get restart :at) (plist-get ctx :now))
-                       (list "r" (format "Resume from %s"
-                                         (lr-track--ts-hm (plist-get restart :at))) 'resume))
-                  (and id (list "x" "Stop now" 'stop))
-                  (and id (< (lr-track--ask-minute (cadr id)) (plist-get ctx :now))
-                       (list "e" "Stop earlier..." 'earlier))
-                  (and (plist-get ctx :reason) (list "y" "Keep running" 'confirm))
-                  (and gap (list "f" "Fill whole gap" 'fill))
-                  (and gap (list "p" "Split gap" 'split))
-                  (list "v" "View day" 'day)
-                  (and lr-track--undo-stack (list "u" "Undo last edit" 'undo))
-                  (and (plist-get ctx :due) (list "z" quiet 'quiet))
-                  (list "q" "Close" 'close))))))
+        (append
+         (mapcar (lambda (a) (cons (concat "C-c " (car a)) (cdr a)))
+                 (or answers (list start (cond (reason earlier) (gap log) (t day))
+                                   (cond (reason confirm) (gap split) (t quiet)))))
+         (list (if (eq auto 'agenda) '("y" "Time menu" more)
+                 '("C-c j" "More   SPC d j" more))))
+      (append
+       answers
+       (delq nil
+             (list (and (or id (not review)) start)
+                   (and prev (list "b" (concat (if id "Back to " "Start ")
+                                               (lr-track--short-name prev 20)) 'back))
+                   (and (not review) restart (plist-get restart :olp) gap
+                        (= (plist-get gap :from) (lr-track--ask-minute (plist-get restart :at)))
+                        (= (plist-get gap :to) (plist-get ctx :now))
+                        (<= (plist-get restart :at) (plist-get ctx :now))
+                        (list "r" (format "Resume from %s"
+                                          (lr-track--ts-hm (plist-get restart :at))) 'resume))
+                   (and id '("x" "Stop now" stop))
+                   (and id (< (lr-track--ask-minute (cadr id)) (plist-get ctx :now)) earlier)
+                   (and (not review) reason confirm)
+                   (and (not review) gap log)
+                   (and (not review) gap split)
+                   day
+                   (and lr-track--undo-stack '("u" "Undo last edit" undo))
+                   (and (plist-get ctx :due) quiet)
+                   '("q" "Close" close)))))))
 
 (defun lr-track--suffixes (items)
   (transient-parse-suffixes
@@ -562,15 +547,21 @@ restore the clock that was running at return, if any."
    (seq-remove (lambda (a) (memq (nth 2 a) '(start back resume stop earlier confirm since)))
                (plist-get lr-track--menu :actions))))
 
+(defconst lr-track--arabic-ctrl-c (event-convert-list '(control #x624))
+  "Physical C-c when the keyboard sends the Arabic PC letter with Control.")
+
 (defun lr-track--aliases (_)
+  "Support Arabic PC letters whether Control produces a Latin or Arabic prefix."
   (let (keys)
-    (when (eq (plist-get lr-track--menu :auto) 'agenda)
-      (push (list (string #x63a) "") keys))
-    (unless (plist-get lr-track--menu :auto)
-      (dolist (a (plist-get lr-track--menu :actions))
+    (dolist (a (plist-get lr-track--menu :actions))
+      (let* ((key (car a)) (prefix (substring key 0 -1)))
         (dolist (pair lr-track--pc)
-          (when (= (aref (car a) 0) (car pair))
-            (push (list (string (cdr pair)) "") keys))))
+          (when (= (aref key (length prefix)) (car pair))
+            (push (list (concat prefix (string (cdr pair))) "") keys)
+            (when (equal prefix "C-c ")
+              (push (list (key-description (vector lr-track--arabic-ctrl-c (cdr pair))) "")
+                    keys))))))
+    (unless (plist-get lr-track--menu :auto)
       (push '("RET" "") keys))
     (lr-track--suffixes keys)))
 
@@ -590,7 +581,8 @@ restore the clock that was running at return, if any."
          (review (plist-get ctx :return))
          (key (if (mouse-event-p last-command-event)
                   (oref (transient-suffix-object) key)
-                (key-description (vector (lr-track--latin last-command-event)))))
+                (concat (when (length= (this-single-command-keys) 2) "C-c ")
+                        (key-description (vector (lr-track--latin last-command-event))))))
          (action (nth 2 (assoc key (plist-get ctx :actions)))))
     (if (or (not (eq (selected-window) (plist-get ctx :window)))
             (not (eq (current-buffer) (plist-get ctx :buffer))))
@@ -672,11 +664,14 @@ Keep Org history, the running clock and the undo stack intact."
         ;; Keep shared Transient commands out of this one menu.  In
         ;; particular C-x, C-s, question mark and arrow keys pass through.
         (let ((transient-show-menu t)
-              (transient-enable-menu-navigation (and (plist-get ctx :return) t))
+              (transient-enable-menu-navigation t)
               (transient-popup-navigation-map (make-sparse-keymap))
               (transient-select-menu-window nil)
               (transient-map (define-keymap "C-g" #'transient-quit-one)))
           (lr-track-menu)
+          ;; Pass unrelated C-c commands through without a Transient prefix update.
+          (dolist (prefix (list "C-c" (key-description (vector lr-track--arabic-ctrl-c))))
+            (keymap-unset transient--redisplay-map prefix t))
           (dolist (key (list transient-common-command-prefix "C-z" "C-q"))
             (keymap-unset transient--transient-map key t)
             (keymap-unset transient--redisplay-map key t)))
