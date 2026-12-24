@@ -649,6 +649,12 @@ it resolves one, and nothing about this laptop is read."
            (path (concat canonical (file-name-nondirectory file))))
       (if (file-symlink-p path) (file-truename path) path))))
 
+(defun lr-track--source-path (file)
+  "Use the same local path for an Org file and its configured mirror.
+Keep distinct files separate when an abbreviation has no local target."
+  (let ((local (expand-file-name (abbreviate-file-name file))))
+    (if (or (equal local file) (file-readable-p local)) local file)))
+
 (defun lr-track--task-files ()
   "List closed-file search sources independently of the Roam project index."
   (let ((visited (make-hash-table :test #'equal))
@@ -667,7 +673,7 @@ it resolves one, and nothing about this laptop is read."
      (delq nil
            (mapcar (lambda (file)
                      (when-let* ((path (ignore-error file-error
-                                        (lr-track--task-file-truename file directories)))
+                                        (lr-track--source-path (lr-track--task-file-truename file directories))))
                                  ((not (string-match-p "\\.\\(?:gpg\\|age\\)\\'" (downcase path)))))
                        path))
                    files)))))
@@ -770,13 +776,14 @@ REVISION is a disk snapshot, or nil for a live buffer."
         (when (and (markerp m) (marker-buffer m))
           (org-with-point-at m
             (when (and buffer-file-name (derived-mode-p 'org-mode) (org-back-to-heading-or-point-min t))
-              (add (lr-track--task-at-point buffer-file-truename nil t))))))
+              (add (lr-track--task-at-point (lr-track--source-path buffer-file-truename) nil t))))))
       (dolist (buffer (buffer-list))
         (with-current-buffer (or (buffer-base-buffer buffer) buffer)
-          (when (and buffer-file-truename (derived-mode-p 'org-mode)
-                     (not (gethash buffer-file-truename open)))
-            (puthash buffer-file-truename t open)
-            (dolist (task (lr-track--scan-tasks buffer-file-truename))
+          (when-let* ((path buffer-file-truename) ((derived-mode-p 'org-mode))
+                      (file (lr-track--source-path path))
+                      ((not (gethash file open))))
+            (puthash file t open)
+            (dolist (task (lr-track--scan-tasks file))
               (add task)))))
       (dolist (file (lr-track--task-files))
         (unless (gethash file open)
@@ -816,7 +823,8 @@ REVISION is a disk snapshot, or nil for a live buffer."
           ;; Capture the position before find-file hooks can insert file tags.
           (let* ((org-mode-hook
                    (cons (lambda ()
-                           (when (and (equal buffer-file-truename file) (<= location (point-max)))
+                           (when (and buffer-file-truename (equal (lr-track--source-path buffer-file-truename) file)
+                                      (<= location (point-max)))
                              (setq marker (copy-marker location t))))
                          org-mode-hook))
                  (buffer (find-file-noselect file)))
@@ -984,6 +992,9 @@ or nil.  Bare numbers are NOT clock times here, they are durations."
      ((string-match "\\`[0-9]*\\.?[0-9]+\\'" s) (float (string-to-number s)))
      (t nil))))
 
+(defvar lr-track--picking-duration nil
+  "Use exact minute durations when assigning part of a review.")
+
 (defun lr-track--parse-when (input cursor now)
   "Parse INPUT as a dated time, next local clock time, or duration from CURSOR.
 For example, use \"2026-12-05 15:30\", \"3:30pm\", \"90m\", or \"now\" for NOW."
@@ -995,8 +1006,12 @@ For example, use \"2026-12-05 15:30\", \"3:30pm\", \"90m\", or \"now\" for NOW."
      ((member s '("now" "n")) now)
      (date (and (< cursor date) (<= date now) date))
      (hm (lr-track--clock-on-day (car hm) (cdr hm) cursor now))
-     (t (let ((mins (lr-track--duration-minutes s)))
-          (and mins (> mins 0) (min now (+ cursor (* 60.0 mins)))))))))
+     (t (when-let* ((mins (lr-track--duration-minutes s))
+                    ((> mins 0))
+                    (end (+ cursor (* 60.0 mins))))
+          (if lr-track--picking-duration
+              (and (= mins (floor mins)) (<= end now) end)
+            (min now end)))))))
 
 ;;;; arrow-key scrubbing (pure core)
 ;;
@@ -1400,15 +1415,20 @@ pure `lr-track--scrub-string'; the existing post-command hook repaints."
   "Minibuffer overlay for the until-when prompt.  Composed OVER the live map, so
 RET, C-g, self-insert, C-a/C-e/C-k and history (M-p/M-n) all fall through.")
 
-(defun lr-track--read-until (cursor now &optional segments label default action)
+(defun lr-track--read-until (cursor now &optional segments label default action duration)
   "Read an end in (CURSOR, NOW] for LABEL after completed SEGMENTS.
-Empty input returns DEFAULT.  ACTION describes the empty-input action."
+Empty input returns DEFAULT.  ACTION describes the empty-input action.
+With DURATION, emphasize the amount and save each accepted selection."
   (let* ((label (or label "activity"))
          (action (or action (if default (format "use %s" (lr-track--date-time default))
                               "keep clock running")))
-         (prompt (format "End %s  %s to %s   Arrows or time   Blank to %s  "
-                         (truncate-string-to-width label 24) (lr-track--ts-hm cursor)
-                         (lr-track--ts-hm now) action))
+         (prompt (if duration
+                     (format "%s   How long?  Arrows, 30m or 2h   Blank to %s  "
+                             (truncate-string-to-width label 24) action)
+                   (format "End %s  %s to %s   Arrows or time   Blank to %s  "
+                           (truncate-string-to-width label 24) (lr-track--ts-hm cursor)
+                           (lr-track--ts-hm now) action)))
+         (lr-track--picking-duration duration)
          (lr-track--scrub-range (list cursor now default)))
     (lr-track--tl-update cursor segments label default)
     (catch 'ok
@@ -1425,8 +1445,11 @@ Empty input returns DEFAULT.  ACTION describes the empty-input action."
             (let ((tm (lr-track--parse-when s cursor now)))
               (if (and (numberp tm) (> (lr-track--clock-minutes cursor tm) 0))
                   (throw 'ok tm)
-                (message "Enter a time in range, e.g. %s or 40m."
-                         (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time now)))
+                (if duration
+                    (message "Choose 1m to %s.  RET takes the rest."
+                             (lr-track--fmt-dur (/ (- now cursor) 60.0)))
+                  (message "Enter a time in range, e.g. %s or 40m."
+                           (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time now))))
                 (sit-for 1.3)))))))))
 
 (defun lr-track--read-clock-end (start task action)

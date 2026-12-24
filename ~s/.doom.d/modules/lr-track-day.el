@@ -23,7 +23,7 @@
 (defconst lr-track--pc
   '((?d . #x64a) (?j . #x62a) (?k . #x646) (?y . #x63a) (?i . #x647)
     (?b . #xfefb) (?b . #x644) (?x . #x621) (?q . #x636) (?t . #x641) (?f . #x628)
-    (?p . #x62d) (?u . #x639) (?v . #x631) (?e . #x62b) (?z . #x626)
+    (?w . #x635) (?p . #x62d) (?u . #x639) (?v . #x631) (?e . #x62b) (?z . #x626)
     (?s . #x633) (?l . #x645) (?r . #x642) (?a . #x634) (?o . #x62e)
     (?\[ . #x62c) (?\] . #x62f) (?. . #x632)))
 
@@ -127,7 +127,7 @@
       (with-current-buffer (or (buffer-base-buffer b) b)
         (when (and buffer-file-truename (derived-mode-p 'org-mode)
                    (not (file-remote-p buffer-file-truename)))
-          (puthash buffer-file-truename (current-buffer) files))))
+          (puthash (lr-track--source-path buffer-file-truename) (current-buffer) files))))
     (maphash (lambda (file buf) (push (cons file buf) out)) files)
     out))
 
@@ -136,7 +136,7 @@
   (let* ((live (and (lr-track--clocking-p) (markerp org-clock-marker)
                     (marker-buffer org-clock-marker)))
          (live-file (and live (buffer-file-name live)
-                         (file-truename (buffer-file-name live))))
+                         (lr-track--source-path (file-truename (buffer-file-name live)))))
          (live-pos (and live (with-current-buffer live
                               (save-excursion (save-restriction
                                                 (widen) (goto-char org-clock-marker)
