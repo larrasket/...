@@ -211,6 +211,12 @@ Return (UNDO-ACTION . BUFFER)."
     (lr-track--ask-clock-in (plist-get stream :name) (plist-get stream :marker)
                             from (lr-track--note-line tag text))))
 
+(defun lr-track--last-in-drawer-p (marker)
+  "Whether the line at MARKER sits at the end of a drawer."
+  (org-with-point-at marker
+    (forward-line 1)
+    (looking-at-p "[ \t]*:END:[ \t]*$")))
+
 (defun lr-track--op-end-at (at)
   "End the running clock at AT and return (ACTION . BUFFER).
 Cancel a zero-minute clock together with its own unedited STATS note."
@@ -234,6 +240,9 @@ Cancel a zero-minute clock together with its own unedited STATS note."
                     (copy-marker (line-beginning-position) t)))))
          (empty (lr-track--ask-in-start-minute-p at start))
          (note (and empty (lr-track--running-note)))
+         ;; A later backfill may have pushed the running pair to the bottom.
+         (clock-last (and empty (lr-track--last-in-drawer-p bol)))
+         (note-last (and note (lr-track--last-in-drawer-p (plist-get note :pos))))
          (r (lr-track--autoout (if empty (min at start) at) 'answer))
          (line nil))
     (when (or (not r) (eq (plist-get r :action) 'failed) (lr-track--clocking-p))
@@ -254,7 +263,8 @@ Cancel a zero-minute clock together with its own unedited STATS note."
     (unless line (set-marker bol nil))
     (cons (list :type 'reopen :hd hd :heading heading :name name :start start :end end
                 :bol (and line bol) :line line
-                :note note :ended-at (plist-get r :at))
+                :note note :clock-last clock-last :note-last note-last
+                :ended-at (plist-get r :at))
           buf)))
 
 
@@ -605,12 +615,16 @@ line, or when another open line in the entry is the one org would resume."
                  (widen)
                  (goto-char bol)
                  (delete-region (point) (min (point-max) (1+ (line-end-position))))))))
-         (lr-track--clock-task-from (cons (plist-get a :name) (plist-get a :hd)) start))
+         (let ((org-log-states-order-reversed (if (plist-get a :clock-last) nil
+                                                org-log-states-order-reversed)))
+           (lr-track--clock-task-from (cons (plist-get a :name) (plist-get a :hd)) start)))
        (unless (and (lr-track--clocking-p) (= (float-time org-clock-start-time) start))
          (error "%s did not start again" (plist-get a :name)))
        (when-let* ((note (plist-get a :note)))
-         (lr-track--insert-log org-clock-hd-marker 'tracker
-                               (string-trim-left (plist-get note :line)) note))
+         (let ((org-log-states-order-reversed (if (plist-get a :note-last) nil
+                                                org-log-states-order-reversed)))
+           (lr-track--insert-log org-clock-hd-marker 'tracker
+                                 (string-trim-left (plist-get note :line)) note)))
        (let ((end (plist-get a :end)))
          (when (and (numberp end) (> end start))
            (lr-track--advance-clock-line end)))

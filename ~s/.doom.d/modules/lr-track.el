@@ -1003,7 +1003,7 @@ For example, use \"2026-12-05 15:30\", \"3:30pm\", \"90m\", or \"now\" for NOW."
          (hm (lr-track--parse-clock s)))
     (cond
      ((string-empty-p s) nil)
-     ((member s '("now" "n")) now)
+     ((or (member s '("now" "n")) (and lr-track--picking-duration (equal s "all"))) now)
      (date (and (< cursor date) (<= date now) date))
      (hm (lr-track--clock-on-day (car hm) (cdr hm) cursor now))
      (t (when-let* ((mins (lr-track--duration-minutes s))
@@ -1422,12 +1422,18 @@ With DURATION, emphasize the amount and save each accepted selection."
   (let* ((label (or label "activity"))
          (action (or action (if default (format "use %s" (lr-track--date-time default))
                               "keep clock running")))
-         (prompt (if duration
-                     (format "%s   How long?  Arrows, 30m or 2h   Blank to %s  "
-                             (truncate-string-to-width label 24) action)
-                   (format "End %s  %s to %s   Arrows or time   Blank to %s  "
-                           (truncate-string-to-width label 24) (lr-track--ts-hm cursor)
-                           (lr-track--ts-hm now) action)))
+         (prompt
+          (cond ((eq duration 'amount)
+                 (format "How long from %s?  [%s]  Arrows, 1h15 or all   %s left  "
+                         (lr-track--ts-hm cursor) (lr-track--fmt-dur (/ (- default cursor) 60.0))
+                         (lr-track--fmt-dur (/ (- now cursor) 60.0))))
+                (duration
+                 (format "%s   How long?  Arrows, 30m or 2h   Blank to %s  "
+                         (truncate-string-to-width label 24) action))
+                (t
+                 (format "End %s  %s to %s   Arrows or time   Blank to %s  "
+                         (truncate-string-to-width label 24) (lr-track--ts-hm cursor)
+                         (lr-track--ts-hm now) action))))
          (lr-track--picking-duration duration)
          (lr-track--scrub-range (list cursor now default)))
     (lr-track--tl-update cursor segments label default)
@@ -1446,7 +1452,7 @@ With DURATION, emphasize the amount and save each accepted selection."
               (if (and (numberp tm) (> (lr-track--clock-minutes cursor tm) 0))
                   (throw 'ok tm)
                 (if duration
-                    (message "Choose 1m to %s.  RET takes the rest."
+                    (message "Choose 1m to %s or type all."
                              (lr-track--fmt-dur (/ (- now cursor) 60.0)))
                   (message "Enter a time in range, e.g. %s or 40m."
                            (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time now))))

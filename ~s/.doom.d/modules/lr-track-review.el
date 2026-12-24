@@ -511,8 +511,9 @@ accept a prefix and keep the rest pending."
     (lr-track--refresh)
     t))
 
-(defun lr-track--duration (range)
+(defun lr-track--duration (range &optional time-first)
   "Assign RANGE one activity at a time, keeping each accepted duration.
+With TIME-FIRST, pick a length on the timeline before choosing the task.
 A gap never changes the active clock.  On a running clock, resume it at
 the chosen boundary and leave any remaining time ready for review."
   (let ((cursor (plist-get range :from)) (to (plist-get range :to))
@@ -523,15 +524,26 @@ the chosen boundary and leave any remaining time ready for review."
           (lr-track--tl-begin cursor to)
           (while (< cursor to)
             (unless gap (lr-track--check-return range))
-            (lr-track--tl-update cursor (reverse done) nil)
-            (let* ((left (lr-track--ask-dur (- to cursor)))
-                   (target (lr-track--choose
-                            (format "%s left from %s   Activity  " left (lr-track--ts-hm cursor)))))
+            (let* ((ordered (reverse done))
+                   (left (lr-track--ask-dur (- to cursor)))
+                   (until
+                    (when time-first
+                      (lr-track--read-until cursor to ordered
+                                            (concat "From " (lr-track--ts-hm cursor))
+                                            (min to (+ cursor 1800)) nil 'amount)))
+                   (target
+                    (if until
+                        (lr-track--choose
+                         (format "Log %s%s   Activity  " (lr-track--range cursor until)
+                                 (if (and id (not gap)) " then resume" "")))
+                      (lr-track--tl-update cursor ordered nil)
+                      (lr-track--choose
+                       (format "%s left from %s   Activity  " left (lr-track--ts-hm cursor))))))
               (unless target (throw 'finish nil))
               (let* ((name (plist-get target :name))
                      (end (lr-track--ask-minute
-                           (lr-track--read-until cursor to (reverse done) name to
-                                                 (concat "save " left) t)))
+                           (or until (lr-track--read-until cursor to ordered name to
+                                                           (concat "save " left) t))))
                      (segments (list (list cursor end target))))
                 (lr-track--check-id id)
                 (if gap
@@ -547,17 +559,15 @@ the chosen boundary and leave any remaining time ready for review."
           t)
       (lr-track--tl-end))))
 
-(defun lr-track--choose-return (review after)
-  "Search all tasks for the interval in REVIEW, then apply AFTER."
+(defun lr-track--log-whole-return (review)
+  "Explicitly assign the entire displayed interval and resume any live clock."
   (lr-track--check-return review)
   (let* ((from (plist-get review :from)) (to (plist-get review :to))
          (target (lr-track--choose
-                  (if (eq after 'continue)
-                      (format "Run since %s   Task or new activity  " (lr-track--date-time from))
-                    (format "Log %s%s   Task or new activity  " (lr-track--range from to)
-                            (if-let* ((current (plist-get review :target)))
-                                (concat " then resume " (lr-track--short-name current)) ""))))))
-    (when target (lr-track--answer-return review (list (list from to target)) after))))
+                  (format "Log %s%s   Task or new activity  " (lr-track--range from to)
+                          (if-let* ((current (plist-get review :target)))
+                              (concat " then resume " (lr-track--short-name current)) "")))))
+    (when target (lr-track--answer-return review (list (list from to target)) 'resume))))
 
 (defun lr-track--other-gap (ctx)
   "Return the first gap separate from the current question."
@@ -587,11 +597,9 @@ the chosen boundary and leave any remaining time ready for review."
 
 (defun lr-track--return-actions (ctx)
   "Offer the displayed interval with the same keys in both menus."
-  (let ((id (plist-get ctx :id))
-        (since (lr-track--ts-hm (plist-get (plist-get ctx :return) :from))))
-    (list (list "d" (if id "Duration then resume..." "Choose duration...") 'duration)
-          (list "a" (concat "Task since " since "...") 'since)
-          (list "l" (if id "Log then resume..." "Log only...") 'log-return)
+  (let ((id (plist-get ctx :id)))
+    (list '("d" "Activity then duration..." duration)
+          (list "l" (if id "Log all then resume..." "Log all as one...") 'log-return)
           (if id '("y" "Keep running" confirm) '("i" "Start now..." start))
           '("s" "Split time..." split-return))))
 
@@ -609,11 +617,14 @@ the chosen boundary and leave any remaining time ready for review."
          (answers (and review (lr-track--return-actions ctx)))
          (first (and (numberp (cadr id)) (lr-track--clock-floor id)))
          (duration (when (not review)
-                     (cond (gap '("d" "Choose duration..." duration))
+                     (cond (gap '("d" "Activity then duration..." duration))
                            ((and first (< (lr-track--unconfirmed id) (plist-get ctx :now)))
                             (list "d" (format "Duration from %s..."
                                               (lr-track--ts-hm (lr-track--unconfirmed id)))
                                   'clock-duration)))))
+         (amount (and (or review duration)
+                      (list "a" "Duration then activity..."
+                            (if (or review gap) 'amount 'clock-amount))))
          (whole (and first (< first (or (plist-get review :from)
                                          (and (not gap) (lr-track--unconfirmed id))
                                          (plist-get ctx :now)))
@@ -625,12 +636,14 @@ the chosen boundary and leave any remaining time ready for review."
     (if auto
         (append
          (mapcar (lambda (a) (cons (concat "C-c " (car a)) (cdr a)))
-                 (append (or answers (list start (cond (reason earlier) (gap log) (t day))
+                 (append (and amount (list amount))
+                         (or answers (list start (cond (reason earlier) (gap log) (t day))
                                            (cond (reason confirm) (gap split) (t quiet))))
                          (delq nil (list duration whole other))))
          (list (if (eq auto 'agenda) '("y" "Time menu" more)
                  '("C-c j" "More   SPC d j" more))))
       (append
+       (and amount (list amount))
        answers
        (delq nil
              (list (and (or id (not review)) start)
@@ -660,12 +673,12 @@ the chosen boundary and leave any remaining time ready for review."
 
 (defun lr-track--left (_)
   (lr-track--suffixes
-   (seq-filter (lambda (a) (memq (nth 2 a) '(start back resume stop earlier confirm since)))
+   (seq-filter (lambda (a) (memq (nth 2 a) '(start back resume stop earlier confirm)))
                (plist-get lr-track--menu :actions))))
 
 (defun lr-track--right (_)
   (lr-track--suffixes
-   (seq-remove (lambda (a) (memq (nth 2 a) '(start back resume stop earlier confirm since)))
+   (seq-remove (lambda (a) (memq (nth 2 a) '(start back resume stop earlier confirm)))
                (plist-get lr-track--menu :actions))))
 
 (defconst lr-track--arabic-ctrl-c (event-convert-list '(control #x624))
@@ -718,9 +731,9 @@ the chosen boundary and leave any remaining time ready for review."
         ('earlier (lr-track-stop t))
         ('confirm (when review (lr-track--check-return review))
                   (lr-track--confirm))
-        ('duration (lr-track--duration (or review gap)))
+        ((or 'duration 'amount) (lr-track--duration (or review gap) (eq action 'amount)))
         ('earlier-gap (lr-track--duration gap))
-        ((or 'whole-clock 'clock-duration)
+        ((or 'whole-clock 'clock-duration 'clock-amount)
          (when review (lr-track--check-return review))
          (let* ((start (if (eq action 'whole-clock) (lr-track--clock-floor id)
                          (lr-track--unconfirmed id)))
@@ -728,11 +741,10 @@ the chosen boundary and leave any remaining time ready for review."
            (unless clock (user-error "Clock changed. Open the menu again"))
            (setq lr-track--return-review clock)
            (unwind-protect
-               (lr-track--duration clock)
+               (lr-track--duration clock (eq action 'clock-amount))
              (when (eq clock lr-track--return-review)
                (setq lr-track--return-review review)))))
-        ('since (lr-track--choose-return review 'continue))
-        ('log-return (lr-track--choose-return review 'resume))
+        ('log-return (lr-track--log-whole-return review))
         ('split-return
          (lr-track--check-return review)
          (lr-track-paint (plist-get review :from) (plist-get review :to)
