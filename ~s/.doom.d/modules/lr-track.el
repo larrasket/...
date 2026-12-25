@@ -18,12 +18,10 @@
 
 (defcustom lr-track-live-clock-line t
   "Keep the running clock's line on disk reading its start to now.
-Every tick moves the line's trailing stamp forward to the current minute, so a
-crash or a kill never leaves a line open and the file always says how long the
-clock has run.  Deterministic: it depends on the clock only, never on this
-laptop.  It never closes the clock and never moves a stamp backwards; your own
-clock-out still ends it, at now or at the time you give.  nil leaves the line
-open until you clock out, as plain org does."
+The first full minute closes the stamp.  A crash before that tick can leave
+the initial open stamp for review.  Later ticks advance only its end.
+Org keeps running until your own clock-out, at now or at the time you give.
+With nil the line stays open until you clock out, as in plain Org."
   :type 'boolean)
 
 (defcustom lr-track-autosave-clock t
@@ -59,7 +57,9 @@ except when an undo restores it.")
 
 (defvar lr-track--phase-failures nil "Alist (PHASE . consecutive-failures).")
 
-(defvar lr-track--state nil "In-memory mirror of the heartbeat sidecar plist.")
+(defvar lr-track--state nil "In-memory reminder state.")
+(defvar lr-track--state-error nil "Last failure to save reminder state.")
+(defvar-local lr-track--clock-save-error nil "A live clock advance did not reach disk.")
 
 (defvar-local lr-track--autosaved-at nil
   "`float-time' this buffer was last autosaved by `lr-track--maybe-autosave'.")
@@ -140,8 +140,8 @@ Keep the start stamp and Org marker intact for subsequent clock operations."
                                         ;; a timer.  The line waits.
                                         (and (not (lr-track--buffer-current-p
                                                    (current-buffer)))
-                                             (progn (lr-track--log
-                                                     'advance-stale (buffer-name))
+                                             (progn (setq lr-track--clock-save-error t)
+                                                    (lr-track--log 'advance-stale (buffer-name))
                                                     t)))
                               (let ((inhibit-field-text-motion t))
                                 ;; Keep indentation and the start stamp intact.
@@ -153,7 +153,8 @@ Keep the start stamp and Org marker intact for subsequent clock operations."
                                              (buffer-base-buffer))
                                 (condition-case err
                                     (lr-track--maybe-autosave (current-buffer) nil)
-                                  (error (lr-track--log 'autosave err)))
+                                  (error (setq lr-track--clock-save-error t)
+                                         (lr-track--log 'autosave err)))
                                 t))))))))))))))))
 
 (defun lr-track--clock-line-end ()
@@ -232,6 +233,8 @@ never happened.  Kill-emacs passes FORCE.  Nothing at all when
                 (< now last))           ; the wall clock stepped back
         (with-current-buffer buffer (setq lr-track--autosaved-at now))
         (lr-track--save-buffer buffer)
+        (with-current-buffer buffer
+          (setq lr-track--clock-save-error (buffer-modified-p)))
         t))))
 
 (defun lr-track--clock-stood-in-p ()
@@ -290,16 +293,45 @@ or inverted interval.  See the module commentary for why each guard exists."
 (defun lr-track--state-file () (expand-file-name "state.eld" (lr-track--cache-dir)))
 
 (defun lr-track--read-state ()
+  "Ignore invalid reminder metadata.  The underlying clocks live in Org."
   (let ((f (lr-track--state-file)))
     (when (file-exists-p f)
-      (ignore-errors (with-temp-buffer (insert-file-contents f) (read (current-buffer)))))))
+      (condition-case err
+          (with-temp-buffer
+            (insert-file-contents f)
+            (let ((state (read (current-buffer))))
+              (unless (and (proper-list-p state) (cl-evenp (length state))
+                           (cl-loop for (key _) on state by #'cddr always (keywordp key)))
+                (error "Invalid tracker state"))
+              (dolist (key '(:last-stop :confirmed :snooze :pending-from :remainder
+                             :review-since :review-from))
+                (unless (numberp (plist-get state key))
+                  (when (plist-get state key) (setq state (plist-put state key nil)))))
+              (when-let* ((clock (plist-get state :running)))
+                (unless (and (proper-list-p clock) (numberp (plist-get clock :at))
+                             (or (null (plist-get clock :start)) (numberp (plist-get clock :start)))
+                             (or (null (plist-get clock :file)) (stringp (plist-get clock :file)))
+                             (proper-list-p (plist-get clock :olp))
+                             (seq-every-p #'stringp (plist-get clock :olp)))
+                  (setq state (plist-put state :running nil))))
+              state))
+        (error (lr-track--log 'read-state err) nil)))))
 
 (defun lr-track--write-state (plist)
-  (ignore-errors
-    (make-directory (lr-track--cache-dir) t)
-    (let ((tmp (make-temp-file (expand-file-name "st" (lr-track--cache-dir)))))
-      (with-temp-file tmp (let ((print-length nil) (print-level nil)) (prin1 plist (current-buffer))))
-      (rename-file tmp (lr-track--state-file) t))))
+  "Replace state atomically.  A failed write stays visible until retried."
+  (let (tmp)
+    (condition-case err
+        (unwind-protect
+            (progn
+              (make-directory (lr-track--cache-dir) t)
+              (setq tmp (make-temp-file (expand-file-name "st" (lr-track--cache-dir))))
+              (with-temp-file tmp
+                (let ((print-length nil) (print-level nil)) (prin1 plist (current-buffer))))
+              (rename-file tmp (lr-track--state-file) t)
+              (setq tmp nil lr-track--state-error nil))
+          (when tmp (ignore-errors (delete-file tmp))))
+      (error (lr-track--log 'save-state err)
+             (setq lr-track--state-error err)))))
 
 (defun lr-track--state-put (&rest kvs)
   "Update the in-memory state with KVS (a plist) and flush it to disk."
@@ -440,7 +472,8 @@ stamp, and never inside org's own clock resolution.  Never signals."
   "Remember only a successfully saved running clock's boundary."
   (when (and (lr-track--clocking-p) (markerp org-clock-marker)
              (eq (current-buffer) (marker-buffer org-clock-marker)))
-    (setq lr-track--saved-clock-boundary
+    (setq lr-track--clock-save-error nil
+          lr-track--saved-clock-boundary
           (cons (float-time org-clock-start-time)
                 (or (lr-track--running-line-end) (float-time org-clock-start-time))))))
 
@@ -474,7 +507,7 @@ disk (the live line), or now when it is open."
   "`org-clock-in-hook': the new clock is the running one, unconfirmed."
   (condition-case err
       (unless (lr-track--clock-stood-in-p)
-        (lr-track--state-put :running (lr-track--running-info) :confirmed nil))
+        (lr-track--state-put :running (lr-track--running-info) :confirmed nil :review-from nil))
     (error (lr-track--log 'clock-in-hook err))))
 
 (defun lr-track--on-clock-out ()
@@ -483,7 +516,7 @@ disk (the live line), or now when it is open."
       (unless (lr-track--clock-stood-in-p)
         (let ((out (and (boundp 'org-clock-out-time) org-clock-out-time
                         (float-time org-clock-out-time))))
-          (lr-track--state-put :running nil :confirmed nil)
+          (lr-track--state-put :running nil :confirmed nil :review-from nil)
           (when out (lr-track--set-last-stop out))))
     (error (lr-track--log 'clock-out-hook err))))
 
@@ -491,7 +524,7 @@ disk (the live line), or now when it is open."
   "`org-clock-cancel-hook': the cancelled clock never ran."
   (condition-case err
       (unless (lr-track--clock-stood-in-p)
-        (lr-track--state-put :running nil :confirmed nil))
+        (lr-track--state-put :running nil :confirmed nil :review-from nil))
     (error (lr-track--log 'clock-cancel-hook err))))
 
 (defun lr-track--on-kill-emacs ()
@@ -522,7 +555,8 @@ it resolves one, and nothing about this laptop is read."
 (defun lr-track--tick-heartbeat ()
   "Tick phase: remember the running clock (state.eld :running)."
   (let ((info (lr-track--running-info)))
-    (when info (lr-track--state-put :running info))))
+    (cond (info (lr-track--state-put :running info))
+          (lr-track--state-error (lr-track--write-state lr-track--state)))))
 
 (defun lr-track--tick-header ()
   "Update the visible status without scanning any files."

@@ -22,6 +22,8 @@ Set to nil to disable return questions.  Focus never changes a clock."
 (defvar lr-track--away-since nil)
 (defvar lr-track--back-at nil)
 (defvar lr-track--return-timer nil)
+(defvar lr-track--prompt-timer nil)
+(defvar lr-track--deferred-prompt nil)
 (defvar lr-track--return-review nil
   "Unanswered time on the current clock or open gap.")
 
@@ -100,10 +102,43 @@ Set to nil to disable return questions.  Focus never changes a clock."
     (unless (and (equal first (plist-get lr-track--state :pending-from)) (equal old rest))
       (lr-track--state-put :pending-from first :remainder rest))))
 
+(defun lr-track--recovery-review (saved row now)
+  "Offer the unconfirmed tail of ROW together with the empty time after it.
+Do not infer time worked after the last save.  Stop at any other clock."
+  (let* ((end (plist-get row :to))
+         (start (plist-get row :from))
+         (floor (max start (or (plist-get lr-track--state :review-since) 0)
+                     (lr-track--ask-minute (or (plist-get lr-track--state :confirmed) 0))))
+         (pending (plist-get lr-track--state :review-from))
+         (from (max floor (min end (or pending floor))))
+         (to now))
+    (when (and (< from now) (<= from end now)
+               (or (plist-get row :open) (< from end)))
+      (dolist (other (lr-track-day-records from now))
+        (unless (and (= (plist-get other :from) start)
+                     (= (plist-get other :pos) (marker-position (plist-get row :pos)))
+                     (file-equal-p (plist-get other :file) (plist-get saved :file)))
+          (setq to (min to (plist-get other :from)))))
+      (when (and (< from to) (<= end to))
+        (list :from from :to to :id nil :recovery row :saved saved)))))
+
+(defun lr-track--reconcile-interruption (now)
+  "Recheck the saved heading before proposing an interrupted interval."
+  (when (plist-get lr-track--return-review :recovery)
+    (setq lr-track--return-review nil))
+  (when-let* ((saved (lr-track--restart))
+              (row (lr-track--interrupted-line saved)))
+    (let ((end (plist-get row :to)))
+      (unless (= end (plist-get saved :at))
+        (setq saved (plist-put (copy-sequence saved) :at end))
+        (lr-track--state-put :running saved))
+      (setq lr-track--return-review (lr-track--recovery-review saved row now)))))
+
 (defun lr-track--scan ()
   "Find actual holes back to the earliest pending stop, including today."
   (let* ((now (lr-track--ask-minute (float-time)))
          (day (lr-track--day-start now))
+         (_ (lr-track--reconcile-interruption now))
          (boundary (lr-track--boundary))
          (base (max (or (plist-get lr-track--state :review-since) 0)
                     (min day (or (plist-get lr-track--state :pending-from) day)
@@ -203,8 +238,12 @@ Set to nil to disable return questions.  Focus never changes a clock."
 (defun lr-track--refresh ()
   (let* ((ctx (lr-track--context)) (gap (plist-get ctx :gap))
          (quiet (plist-get ctx :quiet))
-         (urgent (and (plist-get ctx :due) (not quiet)))
+         (unsaved (and (plist-get ctx :id) (marker-buffer org-clock-marker)
+                       (buffer-local-value 'lr-track--clock-save-error (marker-buffer org-clock-marker))))
+         (urgent (or unsaved lr-track--state-error (and (plist-get ctx :due) (not quiet))))
          (reason (pcase (plist-get ctx :reason)
+                   ((guard unsaved) "Clock unsaved")
+                   ((guard lr-track--state-error) "Reminder state unsaved")
                    ((guard (plist-get ctx :return)) "Review away time")
                    ('overnight "Overnight") ('limit "Past limit")
                    ('stale "Review clock")
@@ -239,6 +278,7 @@ Set to nil to disable return questions.  Focus never changes a clock."
 (defun lr-track--after-edit (kind)
   "Full reconciliation is reserved for corrections, stops and undo."
   (lr-track--agenda-changed)
+  (lr-track--cancel-prompt)
   (let ((review lr-track--return-review))
     (setq lr-track--return-review nil)
     (when lr-track-mode
@@ -246,7 +286,9 @@ Set to nil to disable return questions.  Focus never changes a clock."
           (progn
             (if (eq kind 'start) (lr-track--remember-start) (lr-track--scan))
             ;; An edit elsewhere must not dismiss this clock or an intact gap.
-            (when (and review (equal (plist-get review :id) (lr-track--clock-id))
+            (when (and review (not (plist-get review :recovery))
+                       (not lr-track--return-review)
+                       (equal (plist-get review :id) (lr-track--clock-id))
                        (or (plist-get review :id)
                            (seq-some (lambda (r)
                                        (<= (plist-get r :from) (plist-get review :from)
@@ -267,6 +309,7 @@ Set to nil to disable return questions.  Focus never changes a clock."
          (target (and marker (lr-track--target marker))))
     (unless (and target (equal running (plist-get lr-track--state :running)))
       (user-error "Saved task changed. Press SPC d i to choose it again"))
+    (when (> from now) (user-error "Saved clock is in the future. Check SPC d v"))
     (when (< from now) (lr-track--validate-gap from now))
     (lr-track--check-id nil)
     (lr-track--execute-plan
@@ -345,8 +388,13 @@ Set to nil to disable return questions.  Focus never changes a clock."
 
 (defun lr-track--focus-change ()
   "Remember only the current departure and return.  Never prompt in a focus hook."
+  (when (and lr-track-mode lr-track--deferred-prompt (not lr-track--prompt-timer)
+             (eq (lr-track--focus-state) t))
+    (setq lr-track--prompt-timer
+          (run-with-timer 1 nil #'lr-track--prompt lr-track--deferred-prompt)))
   (if (not (and lr-track-mode lr-track-return-minutes))
-      (lr-track--reset-return)
+      (progn (lr-track--cancel-return-timer)
+             (setq lr-track--away-since nil lr-track--back-at nil))
     (pcase (lr-track--focus-state)
       ('nil
        ;; A pass through Emacs on the way to another app is still one absence.
@@ -379,10 +427,17 @@ Set to nil to disable return questions.  Focus never changes a clock."
   "Carry unresolved minutes forward.  LEFT and BACK only suggest a range.
 A due clock needs review from its last confirmation.  An open gap extends
 back to its actual start.  Never span a separate recorded interval."
+  (or (and (lr-track--restart)
+           (lr-track--reconcile-interruption (lr-track--ask-minute back)))
+      (lr-track--prepare-range left back)))
+
+(defun lr-track--prepare-range (left back)
+  "Build a review for a live clock or a gap ending at BACK."
   (let* ((id (lr-track--clock-id))
          (to (lr-track--ask-minute back))
-         (old (and (equal id (plist-get lr-track--return-review :id))
-                   (plist-get lr-track--return-review :from)))
+         (old (or (and (equal id (plist-get lr-track--return-review :id))
+                       (plist-get lr-track--return-review :from))
+                  (and id (plist-get lr-track--state :review-from))))
          (floor (if id (lr-track--unconfirmed id)
                   (or (plist-get lr-track--state :review-since) 0)))
          (due (and id (lr-track--overdue-before-leaving-p id left)))
@@ -395,6 +450,8 @@ back to its actual start.  Never span a separate recorded interval."
       ;; Retain the oldest gap across the day boundary and a restart.
       (when (and (not id) (or (not pending) (< from pending)))
         (lr-track--state-put :pending-from from))
+      (when (and id (not (equal from (plist-get lr-track--state :review-from))))
+        (lr-track--state-put :review-from from :running (lr-track--running-info)))
       (setq lr-track--return-review (lr-track--review-range id from to)))))
 
 (defun lr-track--return-due-p ()
@@ -459,11 +516,39 @@ back to its actual start.  Never span a separate recorded interval."
 
 (defun lr-track--confirm (&optional through)
   "Acknowledge the current clock THROUGH a chosen minute or the present."
+  (lr-track--cancel-prompt)
   (setq lr-track--return-review nil)
-  (lr-track--state-put :confirmed (or through (float-time)))
+  (lr-track--state-put :confirmed (or through (float-time)) :review-from nil)
   (lr-track--refresh)
   (lr-track--ask-say "Clock kept running")
   t)
+
+(defun lr-track--check-recovery (review now)
+  "Recheck both the original clock and all other records before an answer."
+  (lr-track--check-return review)
+  (let* ((saved (plist-get review :saved))
+         (row (and saved (lr-track--interrupted-line saved)))
+         (fresh (and row (equal row (plist-get review :recovery))
+                     (equal saved (lr-track--restart))
+                     (lr-track--recovery-review saved row now))))
+    (unless (and fresh (= (plist-get review :from) (plist-get fresh :from))
+                 (<= (plist-get review :to) (plist-get fresh :to)))
+      (user-error "Saved interval changed. Check SPC d v"))
+    row))
+
+(defun lr-track--keep-saved (review)
+  "Accept only the displayed saved clock.  Leave later time unanswered."
+  (let* ((now (lr-track--ask-minute (float-time)))
+         (row (lr-track--check-recovery review now))
+         (end (plist-get row :to)))
+    (when (plist-get row :open) (user-error "The saved clock has no end"))
+    (setq lr-track--return-review nil)
+    (lr-track--state-put :confirmed end :review-from nil)
+    (lr-track--scan)
+    (lr-track--refresh)
+    (when (< end now)
+      (lr-track--cancel-prompt)
+      (setq lr-track--prompt-timer (run-with-timer 0.2 nil #'lr-track--prompt 'followup)))))
 
 (defun lr-track--answer-return (review segments after)
   "Assign REVIEW to SEGMENTS as one reversible edit.
@@ -472,6 +557,7 @@ restore the clock that was running at return, if any.  With `duration'
 accept a prefix and keep the rest pending."
   (lr-track--check-return review)
   (let* ((id (plist-get review :id))
+         (recovery (plist-get review :recovery))
          (from (plist-get review :from)) (to (plist-get review :to))
          (now (lr-track--ask-minute (float-time)))
          (cursor from)
@@ -489,9 +575,11 @@ accept a prefix and keep the rest pending."
     (unless (and segments (or (= cursor to) (eq after 'duration)))
       (user-error "Label the entire interval first"))
     (setq resume-at cursor)
-    (when (seq-some (lambda (r) (not (and id (plist-get r :running))))
-                    (lr-track-day-records from (if next now to)))
-      (user-error "Another clock covers this interval. Check SPC d v"))
+    (if recovery
+        (lr-track--check-recovery review now)
+      (when (seq-some (lambda (r) (not (and id (plist-get r :running))))
+                      (lr-track-day-records from (if next now to)))
+        (user-error "Another clock covers this interval. Check SPC d v")))
     (lr-track--check-return review)
     ;; Keep an unchanged leading or trailing segment on its existing clock.
     (when (and current (equal (plist-get (nth 2 (car segments)) :marker) (car id)))
@@ -501,7 +589,9 @@ accept a prefix and keep the rest pending."
       (when (and next (or (eq after 'continue)
                           (equal (plist-get (nth 2 last) :marker) (car id))))
         (setq resume-at (car last) segments (butlast segments)))
-      (let ((ops (append (and id (list (list :end-at end)))
+      (let ((ops (append (when recovery
+                           (list (list :recover (plist-get recovery :target) recovery from cursor)))
+                         (and id (list (list :end-at end)))
                          (lr-track--segment-ops segments)
                          (and next (list (list :start next resume-at "since"
                                                (format "started at %s" (lr-track--ts-hm resume-at))))))))
@@ -510,9 +600,23 @@ accept a prefix and keep the rest pending."
                      (if next (concat "   Running " (plist-get next :name)) "")))
         (when next
           (lr-track--state-put :confirmed (if (eq after 'continue) (float-time) cursor)))))
-    (setq lr-track--return-review (lr-track--review-range (lr-track--clock-id) cursor to))
+    (when (< cursor to)
+      (cond ((lr-track--clocking-p) (lr-track--state-put :review-from cursor))
+            ((not (lr-track--restart)) (lr-track--keep-remainder cursor to))))
+    (if (and recovery (< cursor (plist-get recovery :to)))
+        (when lr-track--return-review
+          (setf (plist-get lr-track--return-review :to)
+                (min to (plist-get lr-track--return-review :to))))
+      (setq lr-track--return-review (lr-track--review-range (lr-track--clock-id) cursor to)))
     (lr-track--refresh)
     t))
+
+(defun lr-track--keep-remainder (from to)
+  "Keep even a few unfinished minutes due through restart and rollover."
+  (when (< (- to from) 600)
+    (let ((first (or (plist-get lr-track--state :pending-from) from)))
+      (lr-track--state-put :remainder from :pending-from (min first from))
+      (lr-track--refresh))))
 
 (defun lr-track--duration (range &optional time-first)
   "Assign RANGE one activity at a time, keeping each accepted duration.
@@ -553,10 +657,7 @@ the chosen boundary and leave any remaining time ready for review."
                     (lr-track--log-segments segments)
                   (lr-track--answer-return range segments 'duration)
                   (setq range lr-track--return-review id (lr-track--clock-id)))
-                (when (and (or gap (not id)) (< end to) (< (- to end) 600))
-                  (let ((first (or (plist-get lr-track--state :pending-from) end)))
-                    (lr-track--state-put :remainder end :pending-from (min first end))
-                    (lr-track--refresh)))
+                (when (and gap (< end to)) (lr-track--keep-remainder end to))
                 (push (list name cursor end) done)
                 (setq cursor end))))
           t)
@@ -579,7 +680,8 @@ the chosen boundary and leave any remaining time ready for review."
 
 (defun lr-track--menu-title ()
   (if-let* ((review (plist-get lr-track--menu :return)))
-      (concat (propertize "What were you doing?   " 'face 'warning)
+      (concat (propertize (if (plist-get review :recovery)
+                              "Review interrupted clock   " "What were you doing?   ") 'face 'warning)
               (lr-track--range (plist-get review :from) (plist-get review :to))
               "\n" (plist-get lr-track--menu :title)
               (when-let* ((gap (lr-track--other-gap lr-track--menu)))
@@ -602,7 +704,9 @@ the chosen boundary and leave any remaining time ready for review."
   "Offer the displayed interval with the same keys in both menus."
   (let ((id (plist-get ctx :id)))
     (list '("d" "Activity then duration..." duration)
-          (list "l" (if id "Log all then resume..." "Log all as one...") 'log-return)
+          (list "l" (cond (id "Log all then resume...")
+                          ((plist-get (plist-get ctx :return) :recovery) "Replace all as one...")
+                          (t "Log all as one...")) 'log-return)
           (if id '("y" "Keep running" confirm) '("i" "Start now..." start))
           '("s" "Split time..." split-return))))
 
@@ -612,22 +716,29 @@ the chosen boundary and leave any remaining time ready for review."
          (review (plist-get ctx :return)) (gap (plist-get ctx :gap))
          (prev (plist-get ctx :prev)) (restart (plist-get ctx :restart))
          (reason (plist-get ctx :reason))
+         (recovery (plist-get review :recovery))
+         (clock-first (and id reason (not review)))
          (start (list "i" (if id "Switch now" "Start now") 'start))
          (log '("l" "Log whole gap" fill)) (split '("s" "Split gap" split))
          (earlier '("e" "Stop earlier..." earlier)) (confirm '("y" "Keep running" confirm))
          (day '("v" "View day" day))
          (quiet (list "z" (concat "Quiet " (lr-track--ask-dur lr-track-snooze-seconds)) 'quiet))
-         (answers (and review (lr-track--return-actions ctx)))
+         (answers (and review
+                       (append (lr-track--return-actions ctx)
+                               (when (and recovery (not (plist-get recovery :open)))
+                                 (list (list "k" (format "Keep saved through %s"
+                                                         (lr-track--ts-hm (plist-get recovery :to)))
+                                             'keep-saved))))))
          (first (and (numberp (cadr id)) (lr-track--clock-floor id)))
          (duration (when (not review)
-                     (cond (gap '("d" "Activity then duration..." duration))
+                     (cond ((and gap (not clock-first)) '("d" "Activity then duration..." duration))
                            ((and first (< (lr-track--unconfirmed id) (plist-get ctx :now)))
                             (list "d" (format "Duration from %s..."
                                               (lr-track--ts-hm (lr-track--unconfirmed id)))
                                   'clock-duration)))))
          (amount (and (or review duration)
                       (list "a" "Duration then activity..."
-                            (if (or review gap) 'amount 'clock-amount))))
+                            (if (or review (and gap (not clock-first))) 'amount 'clock-amount))))
          (whole (and first (< first (or (plist-get review :from)
                                          (and (not gap) (lr-track--unconfirmed id))
                                          (plist-get ctx :now)))
@@ -635,7 +746,8 @@ the chosen boundary and leave any remaining time ready for review."
                                        (lr-track--ts-hm first)
                                        (lr-track--ask-dur (- (plist-get ctx :now) first)))
                            'whole-clock)))
-         (other (and (lr-track--other-gap ctx) '("o" "Earlier gap..." earlier-gap))))
+         (other (and (or (and clock-first gap) (lr-track--other-gap ctx))
+                     '("o" "Earlier gap..." earlier-gap))))
     (if auto
         (append
          (mapcar (lambda (a) (cons (concat "C-c " (car a)) (cdr a)))
@@ -652,7 +764,8 @@ the chosen boundary and leave any remaining time ready for review."
              (list (and (or id (not review)) start)
                    (and prev (list "b" (concat (if id "Back to " "Start ")
                                                (lr-track--short-name prev 20)) 'back))
-                   (and (not review) restart (plist-get restart :olp) gap
+                   (and (or (not review) (and recovery (not (plist-get recovery :open))))
+                        restart (plist-get restart :olp) gap
                         (= (plist-get gap :from) (lr-track--ask-minute (plist-get restart :at)))
                         (= (plist-get gap :to) (plist-get ctx :now))
                         (<= (plist-get restart :at) (plist-get ctx :now))
@@ -728,7 +841,10 @@ the chosen boundary and leave any remaining time ready for review."
         (lr-track--check-id id))
       (pcase action
         ('start (lr-track-clock-in))
-        ('resume (lr-track--resume ctx))
+        ('keep-saved (lr-track--keep-saved review))
+        ('resume (when (plist-get review :recovery)
+                   (lr-track--check-recovery review (lr-track--ask-minute (float-time))))
+                 (lr-track--resume ctx))
         ('back (lr-track--switch (plist-get ctx :prev) id))
         ('stop (lr-track-stop))
         ('earlier (lr-track-stop t))
@@ -760,15 +876,20 @@ the chosen boundary and leave any remaining time ready for review."
                 (lr-track--refresh))
         ('undo (lr-track-undo))))))
 
-(defun lr-track--cleanup ()
+(defun lr-track--cleanup (&optional dismiss)
+  "Cancel menu expiry.  An unrelated command can leave a question unanswered."
   (remove-hook 'transient-exit-hook #'lr-track--cleanup)
-  (when (timerp lr-track--expiry) (cancel-timer lr-track--expiry))
-  (setq lr-track--expiry nil))
+  (when (timerp lr-track--expiry)
+    (cancel-timer lr-track--expiry)
+    (setq lr-track--expiry nil)
+    (unless (or dismiss (memq this-command '(lr-track--dispatch transient-quit-one
+                                              transient-quit-all keyboard-quit)))
+      (lr-track--retry-missed))))
 
 (defun lr-track--dismiss ()
+  (lr-track--cleanup t)
   (when (and transient--prefix (eq (oref transient--prefix command) 'lr-track-menu))
-    (transient--emergency-exit))
-  (lr-track--cleanup))
+    (transient--emergency-exit)))
 
 (defun lr-track-start-fresh ()
   "Clear earlier reminders and start counting from the current minute.
@@ -777,7 +898,8 @@ Keep Org history, the running clock and the undo stack intact."
   (let ((now (lr-track--ask-minute (float-time))))
     (lr-track--dismiss)
     (lr-track--reset-return)
-    (lr-track--state-put :review-since now :pending-from nil :remainder nil :snooze nil
+    (lr-track--cancel-prompt)
+    (lr-track--state-put :review-since now :pending-from nil :remainder nil :snooze nil :review-from nil
                          :running (lr-track--running-info))
     (lr-track--cache-gaps now (lr-track--clock-id) nil)
     (lr-track--refresh)
@@ -785,18 +907,55 @@ Keep Org history, the running clock and the undo stack intact."
       (user-error "Reminders cleared for this session only. Could not save the cutoff"))
     (lr-track--ask-say (format "Reviewing time from %s" (lr-track--date-time now)))))
 
+(defun lr-track--cancel-prompt ()
+  (when (timerp lr-track--prompt-timer) (cancel-timer lr-track--prompt-timer))
+  (setq lr-track--prompt-timer nil lr-track--deferred-prompt nil))
+
+(defun lr-track--prompt (trigger)
+  "Show one deferred question when Emacs is available."
+  (lr-track--cancel-prompt)
+  (when lr-track-mode
+    (condition-case err
+        (cond
+         ((and transient--prefix (eq (oref transient--prefix command) 'lr-track-menu)))
+         ((eq (lr-track--focus-state) nil)
+          ;; Let the focus hook wake the question, even after a brief absence.
+          (setq lr-track--deferred-prompt trigger))
+         ((lr-track--return-busy-p)
+          (setq lr-track--prompt-timer (run-with-timer 2 nil #'lr-track--prompt trigger)))
+         (t (lr-track--open-now trigger)))
+      (error (lr-track--log trigger err)))))
+
+(defun lr-track--expire ()
+  "Close without answering, even when the next visit is hours later."
+  (lr-track--dismiss)
+  (lr-track--retry-missed))
+
+(defun lr-track--retry-missed ()
+  "Try once more after a missed automatic question."
+  (let ((auto (plist-get lr-track--menu :auto)))
+    (when (and lr-track-mode auto (not (eq auto 'retry))
+               (plist-get (lr-track--context) :due))
+      (lr-track--cancel-prompt)
+      (setq lr-track--prompt-timer
+            (run-with-timer lr-track-snooze-seconds nil #'lr-track--prompt 'retry)))))
+
 (defun lr-track--open-now (&optional trigger)
   "Open one nonblocking menu.  TRIGGER indicates an automatic question."
   (unless (or transient--prefix (active-minibuffer-window) executing-kbd-macro
               defining-kbd-macro (and trigger (or current-prefix-arg prefix-arg
                                                 (input-pending-p))))
-    (when (memq trigger '(nil agenda))
+    (when (and (not lr-track--return-review) (lr-track--clocking-p)
+               (plist-get lr-track--state :review-from))
+      (lr-track--prepare-range (plist-get lr-track--state :review-from) (float-time)))
+    (when (memq trigger '(nil agenda retry))
       (unless (lr-track--take-return)
         (when-let* ((r lr-track--return-review)
                     ((equal (lr-track--clock-id) (plist-get r :id)))
                     ((< (plist-get r :to) (lr-track--ask-minute (float-time)))))
           (lr-track--prepare-return (plist-get r :from) (float-time)))))
-    (unless (or (memq trigger '(stopped return)) lr-track--return-review
+    (unless (or (memq trigger '(stopped return))
+                (and lr-track--return-review (not (eq trigger 'startup)))
                 (and lr-track--summary (not trigger)
                      (equal (lr-track--clock-id) (plist-get lr-track--summary :id))
                      (< 0 (- (float-time) (plist-get lr-track--summary :at)) 60)))
@@ -810,6 +969,7 @@ Keep Org history, the running clock and the undo stack intact."
                               (>= (- (plist-get ctx :now)
                                      (or (plist-get lr-track--state :review-since) 0))
                                   600)))))
+        (lr-track--cancel-prompt)
         (setq lr-track--menu
               (append ctx (list :auto trigger :window (selected-window) :buffer (current-buffer)
                                 :prev (unless (or trigger (plist-get ctx :return))
@@ -830,7 +990,7 @@ Keep Org history, the running clock and the undo stack intact."
             (keymap-unset transient--transient-map key t)
             (keymap-unset transient--redisplay-map key t)))
         (add-hook 'transient-exit-hook #'lr-track--cleanup)
-        (setq lr-track--expiry (run-with-timer 120 nil #'lr-track--dismiss))))))
+        (setq lr-track--expiry (run-with-timer 120 nil #'lr-track--expire))))))
 
 (defun lr-track--open (&optional trigger)
   "Wait for an outgoing Transient to finish removing its hooks."
@@ -859,8 +1019,10 @@ Keep Org history, the running clock and the undo stack intact."
            (if lr-track-mode "on" "off")
            (if (memq lr-track--timer timer-list) "timer running" "timer inactive")
            (length lr-track--undo-stack)
-           (if (seq-some (lambda (p) (> (cdr p) 0)) lr-track--phase-failures)
-               "Check *lr-track-log*" "OK")))
+           (cond (lr-track--state-error "Reminder state unsaved")
+                 ((seq-some (lambda (p) (> (cdr p) 0)) lr-track--phase-failures)
+                  "Check *lr-track-log*")
+                 (t "OK"))))
 
 (defvar lr-track-agenda-mode-map
   (let ((map (make-sparse-keymap)))
@@ -937,6 +1099,7 @@ Keep Org history, the running clock and the undo stack intact."
 (defun lr-track--native-in ()
   (unless (or lr-track--internal (lr-track--clock-stood-in-p))
     (lr-track--agenda-changed)
+    (lr-track--cancel-prompt)
     (setq lr-track--return-review nil)
     (condition-case err
         (progn (lr-track--remember-start) (lr-track--refresh))
@@ -977,13 +1140,13 @@ Keep Org history, the running clock and the undo stack intact."
 
 (defun lr-track--startup ()
   (lr-track--install)
-  (condition-case err (lr-track--open 'startup)
-    (error (lr-track--log 'startup err))))
+  (lr-track--prompt 'startup))
 
 (defun lr-track--uninstall ()
   (advice-remove 'vulpea-agenda-files-update #'lr-track--agenda-files)
   (remove-function after-focus-change-function #'lr-track--focus-change)
   (lr-track--reset-return)
+  (lr-track--cancel-prompt)
   (lr-track--dismiss)
   (lr-track--stop-checkin-pulse)
   (remove-hook 'post-command-hook #'lr-track--manual-stop)
