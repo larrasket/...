@@ -36,7 +36,9 @@ Set to nil to disable return questions.  Focus never changes a clock."
 (defvar doom-leader-map)
 (declare-function evil-define-minor-mode-key "ext:evil")
 (declare-function evil-normalize-keymaps "ext:evil")
+(declare-function org-agenda-redo "org-agenda" (&optional all))
 (defconst lr-track--agenda-buffer "*Org Agenda(f)*")
+(defvar-local lr-track--agenda-dirty nil)
 
 (defun lr-track--heading-limit (m)
   "Seconds of the TRACK_MAX on or above the heading at marker M, else 10 h."
@@ -236,6 +238,7 @@ Set to nil to disable return questions.  Focus never changes a clock."
 
 (defun lr-track--after-edit (kind)
   "Full reconciliation is reserved for corrections, stops and undo."
+  (lr-track--agenda-changed)
   (let ((review lr-track--return-review))
     (setq lr-track--return-review nil)
     (when lr-track-mode
@@ -872,6 +875,39 @@ Keep Org history, the running clock and the undo stack intact."
       "y" #'lr-track-checkin (vector #x63a) #'lr-track-checkin)
     (when (bound-and-true-p evil-local-mode) (evil-normalize-keymaps))))
 
+(defun lr-track--agenda-files (&rest _)
+  "Keep plain activity clocks in the agenda when Vulpea rebuilds its project list."
+  (let ((file (lr-track--time-file)))
+    (when (and (listp org-agenda-files) (file-regular-p file) (file-readable-p file)
+               (not (seq-some (lambda (path)
+                                (lr-track--label-file-p (expand-file-name path org-directory)))
+                              org-agenda-files)))
+      (push file org-agenda-files))))
+
+(defun lr-track--agenda-changed ()
+  "Refresh once after an agenda command or on the next visit."
+  (when-let* ((buffer (get-buffer lr-track--agenda-buffer)))
+    (with-current-buffer buffer
+      (setq lr-track--agenda-dirty t)
+      (when (eq buffer (window-buffer (selected-window)))
+        (add-hook 'post-command-hook #'lr-track--agenda-refresh nil t)))))
+
+(defun lr-track--agenda-refresh ()
+  "Refresh stale clock rows without discarding marks or pending agenda undo."
+  (remove-hook 'post-command-hook #'lr-track--agenda-refresh t)
+  (when (and lr-track-mode lr-track--agenda-dirty (derived-mode-p 'org-agenda-mode)
+             (bound-and-true-p org-agenda-show-log)
+             (not (or (bound-and-true-p org-agenda-bulk-marked-entries)
+                      (bound-and-true-p org-agenda-undo-list)
+                      (bound-and-true-p org-agenda-pending-undo-list)
+                      (bound-and-true-p org-agenda-restrict))))
+    (condition-case err
+        (progn
+          (org-agenda-redo t)
+          (lr-track--agenda-install)
+          (setq lr-track--agenda-dirty nil))
+      (error (lr-track--log 'agenda-refresh err)))))
+
 (defun lr-track--agenda-install ()
   (when-let* ((buffer (get-buffer lr-track--agenda-buffer)))
     (with-current-buffer buffer
@@ -880,6 +916,8 @@ Keep Org history, the running clock and the undo stack intact."
 
 (defun lr-track--agenda-open (&rest _)
   (when lr-track-mode
+    (when (equal (buffer-name) lr-track--agenda-buffer)
+      (lr-track--agenda-refresh))
     (lr-track--agenda-install)
     (when (equal (buffer-name) lr-track--agenda-buffer)
       (condition-case err (lr-track--open 'agenda)
@@ -898,6 +936,7 @@ Keep Org history, the running clock and the undo stack intact."
 
 (defun lr-track--native-in ()
   (unless (or lr-track--internal (lr-track--clock-stood-in-p))
+    (lr-track--agenda-changed)
     (setq lr-track--return-review nil)
     (condition-case err
         (progn (lr-track--remember-start) (lr-track--refresh))
@@ -922,8 +961,12 @@ Keep Org history, the running clock and the undo stack intact."
 
 (defun lr-track--install ()
   (lr-track--install-return)
+  (advice-add 'vulpea-agenda-files-update :after #'lr-track--agenda-files)
+  (lr-track--agenda-files)
+  (lr-track--agenda-changed)
   (add-hook 'org-clock-out-hook #'lr-track--native-out 80)
   (add-hook 'org-clock-in-hook #'lr-track--native-in 80)
+  (add-hook 'org-clock-cancel-hook #'lr-track--agenda-changed 80)
   (add-hook 'org-agenda-finalize-hook #'lr-track--agenda-install)
   (advice-add 'salih/org-agenda-no-full-f :after #'lr-track--agenda-open)
   (unless (member lr-track--modeline-form global-mode-string)
@@ -938,6 +981,7 @@ Keep Org history, the running clock and the undo stack intact."
     (error (lr-track--log 'startup err))))
 
 (defun lr-track--uninstall ()
+  (advice-remove 'vulpea-agenda-files-update #'lr-track--agenda-files)
   (remove-function after-focus-change-function #'lr-track--focus-change)
   (lr-track--reset-return)
   (lr-track--dismiss)
@@ -945,11 +989,13 @@ Keep Org history, the running clock and the undo stack intact."
   (remove-hook 'post-command-hook #'lr-track--manual-stop)
   (remove-hook 'org-clock-out-hook #'lr-track--native-out)
   (remove-hook 'org-clock-in-hook #'lr-track--native-in)
+  (remove-hook 'org-clock-cancel-hook #'lr-track--agenda-changed)
   (remove-hook 'org-agenda-finalize-hook #'lr-track--agenda-install)
   (advice-remove 'salih/org-agenda-no-full-f #'lr-track--agenda-open)
   (setq global-mode-string (delete lr-track--modeline-form global-mode-string))
   (when-let* ((buffer (get-buffer lr-track--agenda-buffer)))
     (with-current-buffer buffer
+      (remove-hook 'post-command-hook #'lr-track--agenda-refresh t)
       (when lr-track-agenda-mode
         (lr-track-agenda-mode -1)
         (kill-local-variable 'header-line-format)))))

@@ -3,6 +3,7 @@
 (require 'ert)
 (require 'ert-x)
 (require 'lr-track-review)
+(require 'org-agenda)
 
 (ert-deftest lr-track-confirmation-expires-and-does-not-mask-a-new-limit ()
   (let ((day (lr-track--day-start (float-time))))
@@ -71,6 +72,53 @@
          (when-let* ((b (find-buffer-visiting f)))
            (with-current-buffer b (set-buffer-modified-p nil)) (kill-buffer b)))
        (delete-directory dir t))))
+
+(ert-deftest lr-track-agenda-includes-plain-clocks-after-project-refresh ()
+  (lr-track-test--world
+    (setq org-agenda-files (list file))
+    (lr-track--agenda-files)
+    (should (equal org-agenda-files (list file)))
+    (let ((end (lr-track--day-time now 12 0))
+          (org-agenda-log-mode-items '(clock)))
+      (with-temp-file lr-track-time-file
+        (insert "* Reading\n:LOGBOOK:\n"
+                (lr-track--closed-clock-line (- end 1800) end) ":END:\n"))
+      (dotimes (_ 2)
+        (setq org-agenda-files (list file))
+        (lr-track--agenda-files)
+        (lr-track--agenda-files)
+        (should (equal (org-agenda-files t) (list lr-track-time-file file))))
+      (cl-progv '(org-agenda-show-log-scoped) '(t)
+        (let* ((date (calendar-gregorian-from-absolute (time-to-days (seconds-to-time end))))
+               (items (org-agenda-get-day-entries (car org-agenda-files) date :closed)))
+          (should (= (length items) 1))
+          (should (string-match-p "Reading" (car items))))))))
+
+(ert-deftest lr-track-agenda-refreshes-once-without-losing-agenda-edits ()
+  (lr-track-test--world
+    (with-temp-buffer
+      (org-agenda-mode)
+      (let ((lr-track--agenda-buffer (buffer-name)) (lr-track-mode t)
+            (org-agenda-show-log t) (org-agenda-undo-list '(pending))
+            (redraws 0))
+        (cl-letf (((symbol-function 'org-agenda-redo)
+                   (lambda (all) (should all) (cl-incf redraws)))
+                  ((symbol-function 'lr-track--open) #'ignore))
+          (lr-track--agenda-changed)
+          (lr-track--agenda-open)
+          (should (zerop redraws))
+          (setq org-agenda-undo-list nil)
+          (lr-track--agenda-open)
+          (lr-track--agenda-open)
+          (should (= redraws 1))
+          (save-window-excursion
+            (switch-to-buffer (current-buffer))
+            (lr-track--agenda-changed)
+            (lr-track--agenda-changed)
+            (should (memq #'lr-track--agenda-refresh post-command-hook))
+            (lr-track--agenda-refresh)
+            (should-not (memq #'lr-track--agenda-refresh post-command-hook))
+            (should (= redraws 2))))))))
 
 (ert-deftest lr-track-org-note-routing-loaded-with-tracker ()
   (should (advice-member-p 'org-store-log-note@salih/route-log-note 'org-store-log-note))
