@@ -1,0 +1,110 @@
+;;; lr-org-typing-test.el --- Org completion and checking tests -*- lexical-binding: t; -*-
+
+(require 'ert)
+(require 'org)
+
+;; Mirror Doom's autoload.  With the installed packages on load-path, the
+;; first test checks actual Corfu completion in prose and in a source block.
+(when (locate-library "cape")
+  (autoload 'cape-elisp-block "cape" nil t))
+(when (locate-library "yasnippet-capf")
+  (autoload 'yasnippet-capf "yasnippet-capf" nil t))
+(require 'lr-org-typing)
+
+(ert-deftest lr-org-typing-retries-only-the-nil-constant-load-error ()
+  (let ((provider (make-symbol "mock-provider"))
+        (load-no-native nil)
+        (failure '(setting-constant nil))
+        (original (symbol-function 'require))
+        attempts)
+    (autoload provider "mock-provider")
+    (cl-letf (((symbol-function 'require)
+               (lambda (feature &rest args)
+                 (if (not (eq feature provider))
+                     (apply original feature args)
+                   (push load-no-native attempts)
+                   (if load-no-native feature
+                     (signal (car failure) (cdr failure)))))))
+      (should (eq provider (salih/org-typing--load-provider provider provider)))
+      (should (equal attempts '(t nil)))
+      (should-not load-no-native)
+      (setq failure '(setting-constant t) attempts nil)
+      (should-error (salih/org-typing--load-provider provider provider)
+                    :type 'setting-constant)
+      (should (equal attempts '(nil))))))
+
+(ert-deftest lr-org-typing-corfu-timer-reaches-snippets-in-prose ()
+  (skip-unless (and (locate-library "cape") (locate-library "yasnippet-capf")
+                    (require 'corfu nil t) (require 'corfu-auto nil t)
+                    (require 'yasnippet nil t)))
+  (should (featurep 'cape))
+  (should (featurep 'yasnippet-capf))
+  (should-not (autoloadp (symbol-function 'yasnippet-capf)))
+  (with-temp-buffer
+    (org-mode)
+    (yas-minor-mode 1)
+    (insert "Some prose zzzunlikelysnippetprefix")
+    (let* ((buffer (current-buffer))
+           (tick (corfu-auto--tick))
+           (completion-at-point-functions
+            '(cape-elisp-block pcomplete-completions-at-point yasnippet-capf))
+           (snippet (symbol-function 'yasnippet-capf))
+           called errors timer)
+      (cl-letf (((symbol-function 'yasnippet-capf)
+                 (lambda () (setq called t) (funcall snippet)))
+                ((symbol-function 'corfu--debug)
+                 (lambda (err) (push err errors))))
+        (unwind-protect
+            (progn
+              (setq timer (run-at-time 0 nil
+                            (lambda ()
+                              (with-current-buffer buffer
+                                (corfu-auto--complete-deferred tick)))))
+              (accept-process-output nil 0.1)
+              (should-not errors)
+              (should called))
+          (when timer (cancel-timer timer)))))))
+
+(ert-deftest lr-org-typing-cape-loaded-before-auto-completion ()
+  (skip-unless (and (locate-library "cape") (require 'corfu nil t)))
+  (should (featurep 'cape))
+  (should-not (autoloadp (symbol-function 'cape-elisp-block)))
+  (with-temp-buffer
+    (insert "New note\n#+begin_src emacs-lisp\n(emacs-versio)\n#+end_src\n")
+    (org-mode)
+    (font-lock-ensure)
+    (goto-char (point-min))
+    (search-forward "note")
+    (should-not (corfu--capf-wrapper #'cape-elisp-block 2))
+    (search-forward "versio")
+    (should (corfu--capf-wrapper #'cape-elisp-block 2))))
+
+(defvar flycheck-checker)
+(defvar flycheck-mode)
+(defvar flycheck-global-modes)
+(defvar global-flycheck-mode)
+
+(ert-deftest lr-org-typing-stops-unconfigured-global-checker-only-in-org ()
+  (let ((global-flycheck-mode t)
+        (flycheck-mode t)
+        (flycheck-checker nil)
+        (flycheck-global-modes t)
+        disabled)
+    (cl-letf (((symbol-function 'flycheck-mode)
+               (lambda (arg) (setq disabled arg))))
+      (with-temp-buffer
+        (setq major-mode 'emacs-lisp-mode)
+        (salih/org-typing-setup)
+        (should flycheck-global-modes)
+        (should-not disabled)
+        (setq major-mode 'org-mode)
+        (let ((flycheck-checker 'explicit))
+          (salih/org-typing-setup)
+          (should flycheck-global-modes)
+          (should-not disabled))
+        (salih/org-typing-setup)
+        (should-not flycheck-global-modes)
+        (should (equal -1 disabled))))
+    (should flycheck-global-modes)))
+
+;;; lr-org-typing-test.el ends here

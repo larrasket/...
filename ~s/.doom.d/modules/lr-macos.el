@@ -9,7 +9,9 @@
         mac-command-modifier   'meta
         mac-option-modifier    'none
         frame-title-format     nil
-        org-download-screenshot-method "/usr/local/bin/pngpaste %s"
+        org-download-screenshot-method
+        (concat (shell-quote-argument (or (executable-find "pngpaste") "pngpaste"))
+                " %s")
         ls-lisp-dirs-first     t
         ls-lisp-use-insert-directory-program nil
         epg-pinentry-mode      'loopback)

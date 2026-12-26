@@ -46,6 +46,7 @@
 ;; RSS
 (unpin! elfeed)
 (package! elfeed)
+(package! elfeed-goodies)
 
 ;; Git
 (package! git-auto-commit-mode)
@@ -88,12 +89,17 @@
 (package! evil-ghostel)
 (package! ghostel)
 
-;; AI coding agent (Claude Code via the Agent Client Protocol)
+;; AI coding agents
 (package! shell-maker)
 (package! acp
   :recipe (:host github :repo "xenodium/acp.el"))
 (package! agent-shell
   :recipe (:host github :repo "xenodium/agent-shell"))
+
+(package! codex-sidebar
+  :recipe (:host github :repo "larrasket/codex-sidebar" :branch "feature/ghostel-evil-doom"
+           :files ("codex-sidebar.el"))
+  :pin "bf1aae799324327f92f9170b8ca2e4dd52791b31")
 
 (package! csv-mode)
 

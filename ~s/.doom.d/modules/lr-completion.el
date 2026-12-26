@@ -1,5 +1,7 @@
 ;;; lr-completion.el --- Corfu, Vertico, Consult -*- lexical-binding: t; -*-
 
+(require 'lr-org-typing)
+
 ;;; Text-mode completion
 ;; jinx owns spelling here, so keep the Emacs 30 ispell capf out of
 ;; `completion-at-point-functions'.  Doom only disables it AFTER it first
@@ -25,25 +27,39 @@
   (setq consult-preview-excluded-buffers t))
 
 ;;; Consult-org-roam: narrow with "r" in consult-buffer to list all roam nodes
-;; Hidden by default so `org-roam-node-list' (a full DB scan, slow on a large
-;; corpus) runs only when you actually narrow to ?r, not on every consult-buffer
-;; call.  The :items guard also returns nothing until org-roam has loaded.
+;; Consult collects even hidden sources on every invocation.  Fetch only
+;; the columns needed here, and resolve the selected node by its ID.
+(defun salih/consult-roam-query ()
+  (let ((seen (make-hash-table :test #'equal)))
+    (mapcar
+     (pcase-lambda (`(,title ,id ,file))
+       (let ((label (if (gethash title seen) (format "%s · %s" title id) title)))
+         (puthash title t seen)
+         (cons label (cons id file))))
+     (org-roam-db-query
+      "SELECT title, id, file FROM nodes
+       UNION ALL SELECT a.alias, n.id, n.file FROM aliases a
+       JOIN nodes n ON n.id = a.node_id"))))
+
+(defvar salih/consult-roam-cache nil)
+
+(defun salih/consult-roam-items ()
+  (when (featurep 'org-roam)
+    (let ((version (ignore-errors (salih/org-roam-db-version))))
+      (unless (and version (equal version (car salih/consult-roam-cache)))
+        (setq salih/consult-roam-cache (cons version (salih/consult-roam-query))))
+      (cdr salih/consult-roam-cache))))
+
 (defvar salih/consult-org-roam-node-source
   `(:name     "Roam"
     :narrow   ?r
     :hidden   t
     :category org-roam-node
-    :items    ,(lambda ()
-                 (when (featurep 'org-roam)
-                   (mapcar #'org-roam-node-title (org-roam-node-list))))
-    :annotate ,(lambda (title)
-                 (when-let* ((node (and (featurep 'org-roam)
-                                        (org-roam-node-from-title-or-alias title))))
-                   (file-relative-name (org-roam-node-file node)
-                                       org-roam-directory)))
-    :action   ,(lambda (title)
-                 (when-let* ((node (and (featurep 'org-roam)
-                                        (org-roam-node-from-title-or-alias title))))
+    :items    salih/consult-roam-items
+    :annotate ,(lambda (item)
+                 (file-relative-name (cdr item) org-roam-directory))
+    :action   ,(lambda (item)
+                 (when-let* ((node (org-roam-node-from-id (car item))))
                    (org-roam-node-visit node)))))
 
 (after! consult

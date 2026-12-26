@@ -145,6 +145,7 @@ idempotent, so re-evaluating this file won't stack duplicate advice."
 ;;; Elfeed proper
 
 (after! elfeed
+  (require 'elfeed-goodies)
   (setq elfeed-goodies/entry-pane-size 0.5)
   (setq elfeed-goodies/entry-pane-position 'bottom)
 
@@ -296,6 +297,9 @@ idempotent, so re-evaluating this file won't stack duplicate advice."
           ("https://hnrss.org/newest?q=arab"                     aggregator hn arabic)
           ("https://hnrss.org/newest?q=islam"                    aggregator hn religion)
           ("https://hnrss.org/newest?q=muslim"                   aggregator hn religion)
+
+          ;; science
+          ("https://terrytao.wordpress.com/feed/"                science)
 
           ;; Aggregators - Lobsters
           ("https://lobste.rs/rss"                               aggregator lobsters programming)

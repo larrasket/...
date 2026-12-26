@@ -118,8 +118,7 @@
 
 (defun salih/org-agenda-full-f ()
   (interactive)
-  (setq salih/vulpea-show-full t)
-  (org-agenda nil "l"))
+  (org-agenda nil "L"))
 
 (defun salih/open-agenda ()
   (interactive)

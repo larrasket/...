@@ -8,6 +8,7 @@
 ;;; Org core config (deferred)
 (after! org
   (require 'vulpea)
+  (require 'lr-org-performance)
   (setq org-id-method 'org
         org-log-done nil
         org-agenda-skip-scheduled-if-done nil
@@ -132,12 +133,12 @@
         `(("f" "Agenda Tasks"
            ((org-ql-block '(and (priority "A") (todo "TODO"))
                           ((org-ql-block-header "High-priority tasks")))
-            (org-ql-block '(and (todo "TODO")
-                                (scheduled :to ,(ts-adjust 'day -1 (ts-now))))
+            (org-ql-block '(and (todo "TODO") (scheduled :to -1))
                           ((org-ql-block-header "Late tasks")))
             (org-ql-block '(and (scheduled) (not (done)) (ts-active :on today))
                           ((org-ql-block-header "Today's tasks only")))
-            (agenda "" ((org-agenda-span 4)))
+            (agenda "" ((org-agenda-span 4)
+                        (salih/org-agenda-prefilter t)))
             (org-ql-block '(and (todo "TODO") (tags "@general")
                                 (not (tags "@later")) (not (deadline)) (not (scheduled)))
                           ((org-ql-block-header "Get something done")))
@@ -202,7 +203,14 @@
                           ((org-ql-block-header "Your ungoogled watch later:")))
             (org-ql-block '(and (todo "TODO") (tags "@idea") (tags "@later")
                                 (not (deadline)) (not (scheduled)))
-                          ((org-ql-block-header "Looking for an idea?"))))))))
+                          ((org-ql-block-header "Looking for an idea?")))))))
+  ;; Sticky buffers are keyed by dispatch key.  Keep the archive-inclusive
+  ;; view separate and recompute its file list even on `org-agenda-redo'.
+  (add-to-list 'org-agenda-custom-commands
+               (list "L" "Later Tasks (including archived projects)"
+                     (nth 2 (assoc "l" org-agenda-custom-commands))
+                     '((org-agenda-files (vulpea-project-files-full))))
+               t))
 
 ;;; Org helper functions
 (defun salih/org-archive-done-tasks ()
@@ -294,7 +302,8 @@
     (let* ((element args)
            (properties (cadar element))
            (result (apply orig-fun element))
-           (category (org-entry-get (plist-get properties :org-marker) "CATEGORY"))
+           (category (or (get-text-property 0 'org-category result)
+                         (org-entry-get (plist-get properties :org-marker) "CATEGORY")))
            (category (if (> (length category) 11)
                          (substring category 0 10)
                        category))
@@ -315,22 +324,7 @@
                 (cl-letf (((symbol-function 'org-id-get-create) #'ignore))
                   (apply orig-fun args)))))
 
-;;; Log-note drawer routing
-;; Same result as the old web of :before/:after advices, but without mutating
-;; `org-log-into-drawer' globally (which could leak into unrelated dynamic
-;; scopes).  Org routes clock lines, state/reschedule logs and manual notes all
-;; through `org-store-log-note', tagging each with `org-log-note-purpose':
-;;   - CLOCK lines            -> :LOGBOOK:  (via org-clock-into-drawer)
-;;   - state / reschedule logs -> :STATS:   (via org-log-into-drawer)
-;;   - manual notes (C-c C-z)  -> inline    (the one scoped advice below)
-(setq org-clock-into-drawer "LOGBOOK"
-      org-log-into-drawer   "STATS")
-
-(define-advice org-store-log-note (:around (fn &rest args) salih/route-log-note)
-  "Keep manual notes inline while automatic logs go to the :STATS: drawer."
-  (let ((org-log-into-drawer
-         (if (eq org-log-note-purpose 'note) nil org-log-into-drawer)))
-    (apply fn args)))
+(require 'lr-org-log)
 
 ;;; Org mode hooks
 (add-hook! 'org-mode-hook
@@ -417,9 +411,11 @@
 ;; source of truth for them.  This file only wires the org-mode hook below.
 
 (require 'vulpea)
-(add-hook! 'org-mode-hook
-  (add-hook 'before-save-hook  #'vulpea-project-update-tag nil 'local)
-  (add-hook 'find-file-hook    #'vulpea-project-update-tag nil 'local))
+(defun salih/org-setup-project-tags ()
+  "Classify a note on save.  Browsing it should never rewrite its tags."
+  (add-hook 'before-save-hook #'vulpea-project-update-tag nil 'local))
+
+(add-hook 'org-mode-hook #'salih/org-setup-project-tags)
 
 
 

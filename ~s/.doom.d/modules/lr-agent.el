@@ -1,4 +1,4 @@
-;;; lr-agent.el --- Claude Code in Emacs via agent-shell/ACP -*- lexical-binding: t; -*-
+;;; lr-agent.el --- Claude Code and Codex in Emacs -*- lexical-binding: t; -*-
 ;;
 ;; agent-shell drives Claude Code from an Emacs comint buffer through the
 ;; Agent Client Protocol (ACP).  It spawns the Homebrew-installed
@@ -39,6 +39,53 @@
   ;; exec-path fix above, in case exec-path is ever reset.
   (setq agent-shell-anthropic-claude-acp-command
         '("/opt/homebrew/bin/claude-agent-acp")))
+
+;; Keep the local build usable before the next Doom sync.
+(let ((dir (expand-file-name "codex-sidebar/" doom-local-dir)))
+  (when (file-directory-p dir)
+    (add-to-list 'load-path dir t)))
+
+(defun salih/codex-terminal-setup ()
+  "Use Escape for Evil normal state only in Codex Ghostel buffers."
+  (when (and (derived-mode-p 'ghostel-mode) (bound-and-true-p evil-ghostel-mode))
+    ;; C-c C-r can still switch Escape routing for the current terminal.
+    (evil-ghostel-toggle-send-escape 3)))
+
+(use-package codex-sidebar
+  :commands (codex-sidebar-open codex-sidebar-toggle codex-sidebar-search)
+  :init
+  ;; Command is Meta here. Keep M-k as kill-sentence when editing text.
+  (when (eq system-type 'darwin)
+    (map! :n "M-k" #'codex-sidebar-search))
+  (map! :leader
+        :desc "Codex threads" "o C" #'codex-sidebar-toggle
+        :desc "Find Codex thread" "o /" #'codex-sidebar-search)
+  :config
+  (setq codex-sidebar-executable "/opt/homebrew/bin/codex"
+        codex-sidebar-terminal-backend 'ghostel
+        codex-sidebar-notify-function #'codex-sidebar-notify
+        codex-sidebar-notification-details t
+        codex-sidebar-notification-app (expand-file-name "~/Applications/Codex Sidebar.app")
+        codex-sidebar-state-file (expand-file-name "codex-sidebar-state.eld" doom-data-dir)
+        codex-sidebar-project-open-hook nil)
+  ;; Keep SSH destinations outside the shared Doom configuration.
+  (load (expand-file-name "codex-sidebar-remotes.el" doom-local-dir) t t t)
+  (when (eq system-type 'darwin)
+    (let ((helper (expand-file-name "codex-sidebar/codex-sidebar-caps-lock" doom-local-dir)))
+      (when (file-executable-p helper)
+        (setq codex-sidebar-caps-lock-program helper)
+        (codex-sidebar-caps-lock-mode 1))))
+  ;; Command sends Meta on this Mac.  Let Doom's workspace keys win
+  ;; over Ghostel's Meta handling while C-c 1…9 stay on chat tabs.
+  (dotimes (digit 10)
+    (let* ((key (kbd (format "M-%d" digit)))
+           (command (global-key-binding key)))
+      (when (and (symbolp command)
+                 (string-prefix-p "+workspace/switch-to-" (symbol-name command)))
+        (define-key codex-sidebar-terminal-mode-map key command))))
+
+  (add-hook 'codex-sidebar-terminal-hook #'salih/codex-terminal-setup)
+  (add-hook 'codex-sidebar-mode-hook #'hl-line-mode))
 
 (provide 'lr-agent)
 ;;; lr-agent.el ends here
