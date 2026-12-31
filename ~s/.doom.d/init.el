@@ -2,6 +2,7 @@
 
 (setq evil-respect-visual-line-mode t)
 (setq load-prefer-newer t)
+(add-to-list 'load-path "/opt/homebrew/share/emacs/site-lisp/mu/mu4e")
 (doom! :completion
        vertico
        (corfu +icons)
@@ -63,8 +64,8 @@
        web
        yaml
 
-       ;; :email
-       ;; (mu4e +mbsync)
+       :email
+       (mu4e +mbsync)
 
        :app
        irc
