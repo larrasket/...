@@ -182,16 +182,11 @@
   (require 'lr-org-noter)
   (require 'lr-academic))
 
-;; (with-eval-after-load 'mu4e
-;;   (require 'lr-email))
+(with-eval-after-load 'mu4e
+  (require 'lr-email))
 
 (with-eval-after-load 'circe
   (require 'lr-irc))
-
-;; Kept so `salih/open-inbox' can (require 'mu4e) on demand while the :email
-;; module is disabled.
-(add-to-list 'load-path "/opt/homebrew/share/emacs/site-lisp/mu/mu4e")
-
 
 (defvar my/theme-cycle nil
   "Shuffled list of themes to cycle through without repetition.")

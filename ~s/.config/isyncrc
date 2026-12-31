@@ -8,8 +8,8 @@ AuthMechs LOGIN
 #CertificateFile /etc/ssl/certs/ca-certificates.crt
 
 MaildirStore icloud-local
-Path ~/mailbox/icloud/ 
-Inbox ~/mailbox/icloud*Inbox
+Path ~/mailbox/icloud/
+Inbox ~/mailbox/icloud/INBOX
 SubFolders Verbatim
 
 IMAPStore icloud-remote
@@ -21,5 +21,6 @@ Near :icloud-local:
 Patterns *
 Create Near
 Sync All
-Expunge Both
+# Clean up local copies after server-side moves. Leave server expunges to Mail.
+Expunge Near
 SyncState *

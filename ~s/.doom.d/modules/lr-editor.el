@@ -128,12 +128,13 @@
 
 ;;; Inbox launcher
 (defun salih/open-inbox ()
-  "Open mu4e inbox, loading mu4e if needed."
+  "Show Personal and mail still waiting for Apple Mail rules."
   (interactive)
   (require 'mu4e)
-  (setq mu4e-search-threads t)
-  (mu4e~headers-jump-to-maildir "/icloud/Personal")
-  (mu4e-search-change-sorting :date 'descending))
+  (setq mu4e-search-threads t
+        mu4e-search-sort-field :date
+        mu4e-search-sort-direction 'descending)
+  (mu4e-search "(maildir:/icloud/Personal OR maildir:/icloud/INBOX) AND NOT flag:trashed"))
 
 (defun salih/zathura-open ()
   (interactive)

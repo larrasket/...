@@ -1,0 +1,54 @@
+# Using mu4e with Apple Mail
+
+Keep Apple Mail running if you rely on its Mac rules. They move messages
+into iCloud folders. Every five minutes while mu4e is running, mbsync
+syncs those folders and mu indexes the local copies under `~/mailbox`.
+Apple Mail's own database stays separate.
+
+Use `SPC o i` for Personal plus Inbox. A message can briefly appear there
+before Mail files it. Run `M-x mu4e-update-mail-and-index` to refresh now.
+
+| Bookmark key | Folder |
+| --- | --- |
+| `p` | Personal |
+| `i` | INBOX |
+| `a` | Automated |
+| `G` | Git |
+| `b` | Burner |
+| `o` | Old |
+| `g` | Gmail |
+| `r` | Archive |
+
+For filtering while the Mac is asleep, recreate supported rules in
+[iCloud Mail settings](https://support.apple.com/guide/icloud/set-up-filtering-rules-mm6b1a3f8a/icloud).
+Keep the same destinations and rule order. Test each move with Mail quit,
+then disable its Mac equivalent. Check rules with several alternative
+recipients or senders carefully. They may need multiple iCloud rules.
+Folders under On My Mac and local color changes won't appear in mu4e.
+
+## First connection
+
+1. Generate an [Apple app-specific password](https://support.apple.com/en-us/102654).
+   If the custom-domain login in `~/.config/isyncrc` fails, try the username
+   part of the primary iCloud address, then the full address, as described
+   in [Apple's IMAP settings](https://support.apple.com/en-us/102525).
+2. Edit `~/.authinfo.gpg` in Emacs. Add or update the following single line
+   locally, replacing both placeholders. Use the full iCloud address for
+   SMTP. The existing `getmupassword.sh` helper uses the same password for IMAP.
+
+   ```text
+   machine smtp.mail.me.com login YOUR_ICLOUD_ADDRESS port 587 password APP_SPECIFIC_PASSWORD
+   ```
+
+3. Before opening mu4e, check the folder list and do a download-only first sync.
+   These commands assume the Maildir and mu index have already been initialized.
+
+   ```sh
+   mbsync --config ~/.config/isyncrc --list icloud
+   mbsync --config ~/.config/isyncrc --pull --new --flags --create-near icloud
+   mu index
+   ```
+
+4. Restart Emacs and open `M-x mu4e`. Normal sync is bidirectional, so
+   moves and read flags propagate back to iCloud. Only the local side
+   automatically expunges deleted messages. Leave server cleanup to Mail.
