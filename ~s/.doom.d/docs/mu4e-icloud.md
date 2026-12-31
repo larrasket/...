@@ -8,16 +8,11 @@ Apple Mail's own database stays separate.
 Use `SPC o i` for Personal plus Inbox. A message can briefly appear there
 before Mail files it. Run `M-x mu4e-update-mail-and-index` to refresh now.
 
-Threads with two or more replies start folded. Each summary shows the
-senders, subject, latest date, and a blue message count including the
-first message. A blue dot and unread count flag new mail. Click the
-summary or press `Tab` on the first message to expand it. `Shift-Tab`
-toggles all threads. A direct jump to a reply keeps it visible.
-
-Previews come from the newest message in each fold. A background Python 3
-process reads up to 128 KiB per local file. It skips encrypted mail, never
-fetches remote content, and leaves read flags alone. When no preview is
-available the summary shows just the names and subject rows.
+Threads with two or more replies start folded. The first message keeps its
+normal header. The line below counts only the hidden replies, for example
+`▸ 2 replies · 1 unread`. Press `Tab` on the first message to toggle that
+thread or `Shift-Tab` to toggle all threads. A direct jump to a reply
+keeps it visible.
 
 | Bookmark key | Folder |
 | --- | --- |
