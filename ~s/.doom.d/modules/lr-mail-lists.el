@@ -2,7 +2,11 @@
 
 (require 'subr-x)
 (defvar doom-user-dir)
+(defvar +mu4e-personal-addresses)
 (declare-function mu4e-compose-new "mu4e-compose")
+(declare-function mu4e "mu4e")
+(declare-function mu4e-server-properties "mu4e-server")
+(declare-function message-goto-body "message")
 (declare-function message-goto-subject "message")
 
 (defvar salih/mail-list-directory (expand-file-name "mail-lists/" doom-user-dir)
@@ -43,6 +47,12 @@
   (interactive (list (read-file-name "Recipient list: " salih/mail-list-directory nil t)))
   (let ((members (salih/mail-list-members file)))
     (require 'mu4e)
+    ;; When a share launches Emacs, the first mu server handshake is async.
+    ;; The draft path needs the root Maildir from that handshake.
+    (mu4e t)
+    (with-timeout (10 (user-error "Timed out waiting for the mu4e Maildir"))
+      (while (not (plist-get (mu4e-server-properties) :root-maildir))
+        (accept-process-output nil 0.05)))
     (let ((draft (mu4e-compose-new nil nil `((Bcc . ,(string-join members ", "))))))
       (with-current-buffer draft (message-goto-subject))
       (message "%s: %d Bcc recipients" (file-name-base file) (length members))
@@ -61,6 +71,28 @@
     (if (file-exists-p file)
         (salih/mail-broadcast file)
       (salih/edit-intellectuals))))
+
+(defun salih/share-to-intellectuals (url)
+  "Open an unsent Intellectuals draft with URL below space for a note."
+  (unless (string-match-p (rx bos (or "https://" "http://")
+                              (+ (not (any space cntrl))) eos)
+                          url)
+    (user-error "Share one web link"))
+  ;; Don't block emacsclient at Doom's From prompt. The From header
+  ;; remains editable and ordinary compose commands keep their prompts.
+  (let* ((user-mail-address (default-value 'user-mail-address))
+         (+mu4e-personal-addresses (list user-mail-address))
+         (draft (salih/mail-intellectuals)))
+    (with-current-buffer draft
+      (when (derived-mode-p 'mu4e-compose-mode)
+        (message-goto-body)
+        (insert "\n\n" url "\n")
+        (message-goto-subject)
+        (when (bound-and-true-p evil-local-mode)
+          (evil-insert-state))))
+    (when (display-graphic-p)
+      (select-frame-set-input-focus (selected-frame)))
+    t))
 
 (provide 'lr-mail-lists)
 ;;; lr-mail-lists.el ends here

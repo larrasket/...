@@ -45,6 +45,29 @@ recipients. The directory is ignored by Git, so copy it separately to a new
 machine. For another list, save a separate text file there and choose it with
 `M-x salih/mail-broadcast`.
 
+### Share a link from macOS
+
+In Safari, choose **Share → Share to Intellectuals** for one HTTP or HTTPS
+link. Emacs opens a mu4e draft with the current list in Bcc and the cursor
+in Subject. Write a note above the link, change From if needed, and send
+when ready. Sharing never sends mail automatically.
+
+To install on another Mac, use Apple's Command Line Tools and the same
+Doom configuration. The helper expects `/Applications/Emacs.app` with the
+Emacs server enabled and `/opt/homebrew/bin/emacsclient`. The app contains
+no contact data. Set up the private list in Emacs before sharing.
+
+```sh
+cd ~/.doom.d
+out=$(mktemp -d)
+macos/share-to-intellectuals/build.sh "$out"
+mkdir -p ~/Applications
+app="$HOME/Applications/Share to Intellectuals.app"
+ditto "$out/Share to Intellectuals.app" "$app"
+open -W "$app"
+pluginkit -e use -i org.lr0.Intellectuals.Share
+```
+
 ## First connection
 
 1. Generate an [Apple app-specific password](https://support.apple.com/en-us/102654).
