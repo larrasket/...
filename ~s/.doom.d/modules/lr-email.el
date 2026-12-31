@@ -5,6 +5,8 @@
   (setq mu4e-get-mail-command "mbsync --config ~/.config/isyncrc icloud"
         mu4e-update-interval 300
         mu4e-headers-visible-lines 10
+        mu4e-thread-fold-unread t
+        mu4e-thread-fold-single-children nil
         mu4e-modeline-show-global nil
         mu4e-compose-signature (format "Regards\n%s" user-first-name)
         mu4e-headers-fields '((:human-date   . 12)
@@ -12,6 +14,15 @@
                                (:mailing-list . 10)
                                (:from         . 22)
                                (:subject      . nil)))
+
+  ;; mu4e enables thread mode once the search results are ready.  Keep a
+  ;; directly targeted reply visible when jumping to a specific message.
+  (defun salih/mu4e-fold-threads ()
+    (when mu4e-thread-mode
+      (mu4e-thread-fold-all)
+      (when (mu4e-thread-message-folded-p)
+        (mu4e-thread-unfold))))
+  (add-hook 'mu4e-thread-mode-hook #'salih/mu4e-fold-threads)
 
   ;; Folders
   (setq mu4e-drafts-folder "/icloud/Drafts"

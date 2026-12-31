@@ -8,6 +8,11 @@ Apple Mail's own database stays separate.
 Use `SPC o i` for Personal plus Inbox. A message can briefly appear there
 before Mail files it. Run `M-x mu4e-update-mail-and-index` to refresh now.
 
+Threads with two or more replies start folded in the headers list. The
+summary shows how many messages are hidden and how many are unread.
+Press `Tab` on the first message to toggle that conversation or `Shift-Tab`
+to toggle all conversations. A direct jump to a reply keeps it visible.
+
 | Bookmark key | Folder |
 | --- | --- |
 | `p` | Personal |
