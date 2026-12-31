@@ -26,6 +26,25 @@ then disable its Mac equivalent. Check rules with several alternative
 recipients or senders carefully. They may need multiple iCloud rules.
 Folders under On My Mac and local color changes won't appear in mu4e.
 
+## Private mailing lists
+
+Press `SPC o I` (uppercase I) or run `M-x salih/mail-intellectuals` to open
+one draft. Everyone goes in Bcc. Leave To and Cc empty to keep the list
+private. Review the draft and send it normally when ready.
+
+`M-x salih/edit-intellectuals` opens `~/.doom.d/mail-lists/intellectuals.txt`.
+Use one address per line. Blank lines and lines starting with `#` are ignored.
+
+```text
+Ada Test <ada@example.org>
+sam@example.org
+```
+
+Save the file before starting a new draft. Existing drafts keep their original
+recipients. The directory is ignored by Git, so copy it separately to a new
+machine. For another list, save a separate text file there and choose it with
+`M-x salih/mail-broadcast`.
+
 ## First connection
 
 1. Generate an [Apple app-specific password](https://support.apple.com/en-us/102654).

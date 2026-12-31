@@ -185,6 +185,9 @@
 (with-eval-after-load 'mu4e
   (require 'lr-email))
 
+(require 'lr-mail-lists)
+(map! :leader :desc "Mail Intellectuals" "o I" #'salih/mail-intellectuals)
+
 (with-eval-after-load 'circe
   (require 'lr-irc))
 
