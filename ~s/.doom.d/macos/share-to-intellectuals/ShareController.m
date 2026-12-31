@@ -1,4 +1,4 @@
-#import <AppKit/AppKit.h>
+#import "OpenDraft.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 @interface ShareController : NSViewController
@@ -31,23 +31,8 @@
         for (NSItemProvider *provider in item.attachments) {
             if (![provider hasItemConformingToTypeIdentifier:UTTypeURL.identifier]) continue;
             [provider loadObjectOfClass:NSURL.class completionHandler:^(id object, NSError *error) {
-                NSURL *url = object;
-                if (!url || !url.host.length ||
-                    ![@[@"http", @"https"] containsObject:url.scheme.lowercaseString]) {
-                    [self finish:error ?: [NSError errorWithDomain:NSURLErrorDomain
-                                                            code:NSURLErrorUnsupportedURL userInfo:nil]];
-                    return;
-                }
-                // Target the containing app explicitly, even if another app claims the scheme.
-                NSURLComponents *request = [NSURLComponents componentsWithString:@"lr0-intellectuals://compose"];
-                request.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:url.absoluteString]];
-                NSURL *app = NSBundle.mainBundle.bundleURL;
-                for (int i = 0; i < 3; i++) app = app.URLByDeletingLastPathComponent;
-                NSWorkspaceOpenConfiguration *config = NSWorkspaceOpenConfiguration.configuration;
-                [NSWorkspace.sharedWorkspace openURLs:@[request.URL] withApplicationAtURL:app
-                    configuration:config completionHandler:^(NSRunningApplication *app, NSError *err) {
-                        [self finish:err];
-                    }];
+                if (error) [self finish:error];
+                else OpenDraft(object, ^(NSError *err) { [self finish:err]; });
             }];
             return;
         }

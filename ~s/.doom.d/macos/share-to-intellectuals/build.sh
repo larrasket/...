@@ -6,7 +6,9 @@ out=${1:-$(mktemp -d)}
 name="Share to Intellectuals"
 app="$out/$name.app"
 extension="$app/Contents/PlugIns/Intellectuals.appex"
-mkdir -p "$app/Contents/"{MacOS,Resources} "$extension/Contents/"{MacOS,Resources}
+safari="$app/Contents/PlugIns/Safari.appex"
+signing=${SIGNING_IDENTITY:--}
+mkdir -p "$app/Contents/"{MacOS,Resources} "$extension/Contents/"{MacOS,Resources} "$safari/Contents/"{MacOS,Resources}
 export CLANG_MODULE_CACHE_PATH="$out/module-cache"
 
 plist() {
@@ -18,8 +20,8 @@ plist() {
 <key>CFBundleName</key><string>$name</string>
 <key>CFBundleDisplayName</key><string>$name</string>
 <key>CFBundleIconFile</key><string>Intellectuals.icns</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>1.1</string>
 <key>CFBundlePackageType</key><string>$4</string>
 $5
 </dict></plist>
@@ -44,13 +46,24 @@ plist "$extension" .Share Share XPC! '
     </dict>
 </dict>'
 
+plist "$safari" .Safari Safari XPC! '
+<key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string>
+    <key>NSExtensionPrincipalClass</key><string>SafariHandler</string>
+</dict>'
+xcrun clang -fobjc-arc -fapplication-extension -framework AppKit -framework SafariServices \
+    -e _NSExtensionMain SafariHandler.m -o "$safari/Contents/MacOS/Safari"
 xcrun clang -fobjc-arc -fapplication-extension -framework AppKit -framework UniformTypeIdentifiers \
     -e _NSExtensionMain ShareController.m -o "$extension/Contents/MacOS/Share"
 xcrun swiftc -module-cache-path "$out/module-cache" main.swift -o "$app/Contents/MacOS/Intellectuals"
 xcrun swift -module-cache-path "$out/module-cache" icon.swift "$out/Intellectuals.iconset"
 iconutil -c icns "$out/Intellectuals.iconset" -o "$app/Contents/Resources/Intellectuals.icns"
 cp "$app/Contents/Resources/Intellectuals.icns" "$extension/Contents/Resources/"
-codesign --force --sign - --entitlements Share.entitlements "$extension"
-codesign --force --sign - "$app"
+cp "$app/Contents/Resources/Intellectuals.icns" safari/* "$safari/Contents/Resources/"
+cp "$out/Intellectuals.iconset/icon_128x128.png" "$safari/Contents/Resources/icon.png"
+for plugin in "$extension" "$safari"; do
+    codesign --force --sign "$signing" --entitlements Share.entitlements "$plugin"
+done
+codesign --force --sign "$signing" "$app"
 codesign --verify --deep --strict "$app"
 echo "$app"

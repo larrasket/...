@@ -47,8 +47,12 @@ machine. For another list, save a separate text file there and choose it with
 
 ### Share a link from macOS
 
-In Safari, choose **Share → Share to Intellectuals** for one HTTP or HTTPS
-link. Emacs opens a mu4e draft with the current list in Bcc and the cursor
+In Safari, click the **Share to Intellectuals** envelope beside Share.
+The button reads the current tab's URL on click. An exclamation mark means
+the link couldn't be handed off. Only HTTP and HTTPS links are supported.
+The original **Share → Share to Intellectuals** also works in other apps.
+
+Emacs opens a mu4e draft with the current list in Bcc and the cursor
 in Subject. Write a note above the link, change From if needed, and send
 when ready. Sharing never sends mail automatically.
 
@@ -60,13 +64,18 @@ no contact data. Set up the private list in Emacs before sharing.
 ```sh
 cd ~/.doom.d
 out=$(mktemp -d)
-macos/share-to-intellectuals/build.sh "$out"
+SIGNING_IDENTITY="Apple Development" macos/share-to-intellectuals/build.sh "$out"
 mkdir -p ~/Applications
 app="$HOME/Applications/Share to Intellectuals.app"
 ditto "$out/Share to Intellectuals.app" "$app"
 open -W "$app"
 pluginkit -e use -i org.lr0.Intellectuals.Share
 ```
+
+Enable **Share to Intellectuals** in **Safari → Settings → Extensions**.
+Command-drag its envelope next to Share. The Safari button uses a local
+Apple Development signing identity. For the macOS Share menu alone, omit
+`SIGNING_IDENTITY` to build with an ad hoc signature.
 
 ## First connection
 
