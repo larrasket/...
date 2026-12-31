@@ -3,6 +3,7 @@
 ;;; Mu4e (fully deferred)
 (after! mu4e
   (require 'lr-mail-threads)
+  (require 'lr-mail-paste)
   (setq mu4e-get-mail-command "mbsync --config ~/.config/isyncrc icloud"
         mu4e-update-interval 300
         mu4e-headers-visible-lines 10

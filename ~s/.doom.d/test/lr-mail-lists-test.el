@@ -3,6 +3,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'message)
+(require 'mm-decode)
 (require 'smtpmail)
 (unless (locate-library "mu4e")
   (add-to-list 'load-path "/opt/homebrew/share/emacs/site-lisp/mu/mu4e"))
@@ -101,3 +102,62 @@
              (lambda () (ert-fail "Unexpected draft"))))
     (dolist (url '("file:///private/test" "javascript:test()" "https://example.org/\nBcc: other"))
       (should-error (salih/share-to-intellectuals url) :type 'user-error))))
+
+(ert-deftest salih-mail-list-delete-one-draft-row ()
+  (let ((members '("ada@example.org" "sam@example.org" "max@example.org")))
+    (dolist (removed members)
+      (with-temp-buffer
+        (insert "To: " (string-join members ", ") "\nSubject: Hello\n"
+                mail-header-separator "\nNote\n")
+        (salih/mail-list-setup)
+        (salih/mail-list-rows members)
+        (goto-char (point-min))
+        (should (re-search-forward (concat "^    " (regexp-quote removed) ",?$") nil t))
+        (delete-region (line-beginning-position) (line-beginning-position 2))
+        (message-fix-before-sending)
+        (let ((message-send-hook (remq t message-send-hook)))
+          (run-hooks 'message-send-hook))
+        (should (equal (message-field-value "Subject") "Hello"))
+        (should-not (string-suffix-p "," (message-field-value "To")))
+        (should (string-suffix-p "Note\n" (buffer-string)))
+        (should (equal (sort (smtpmail-deduce-address-list
+                              (current-buffer) (point-min) (point-max)) #'string<)
+                       (sort (remove removed members) #'string<)))))))
+
+(load (expand-file-name "../modules/lr-mail-paste.el" (file-name-directory load-file-name)))
+
+(ert-deftest salih-mail-attach-clipboard-png-in-draft ()
+  (let ((png (base64-decode-string
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")))
+    (with-temp-buffer
+      (insert "Hello")
+      (cl-letf (((symbol-function 'salih/mail-clipboard-png) (lambda () png)))
+        (call-interactively #'salih/mail-paste))
+      (should (= (point) 6))
+      (should (string-prefix-p "Hello\n<#part " (buffer-string)))
+      (let ((draft (buffer-substring-no-properties (point-min) (point-max))))
+        (with-temp-buffer
+          (insert draft)
+          (salih/mail-restore-pngs)
+          (should (get-char-property 7 'display))
+          (should (equal draft (buffer-string)))
+          (let ((mime (mml-generate-mime)))
+            (erase-buffer)
+            (insert mime)
+            (let* ((parts (mm-dissect-buffer t))
+                   (attachment (nth 2 parts)))
+              (unwind-protect
+                  (progn
+                    (should (equal (mm-handle-media-type attachment) "image/png"))
+                    (should (equal (car (mm-handle-disposition attachment)) "attachment"))
+                    (should (string-match-p "clipboard-[0-9-]+\\.png"
+                                            (mm-handle-filename attachment)))
+                    (should (equal png (mm-get-part attachment))))
+                (mm-destroy-parts parts)))))))))
+
+(ert-deftest salih-mail-paste-falls-back-to-text ()
+  (with-temp-buffer
+    (let ((kill-ring '("sample")) (interprogram-paste-function nil))
+      (cl-letf (((symbol-function 'salih/mail-clipboard-png) #'ignore))
+        (call-interactively #'salih/mail-paste))
+      (should (equal (buffer-string) "sample")))))

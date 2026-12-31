@@ -8,6 +8,8 @@
 (declare-function mu4e-server-properties "mu4e-server")
 (declare-function message-goto-body "message")
 (declare-function message-goto-subject "message")
+(declare-function message-narrow-to-headers "message")
+(declare-function message-field-value "message")
 
 (defvar salih/mail-list-directory (expand-file-name "mail-lists/" doom-user-dir)
   "Directory of private recipient lists, one mailbox per line.")
@@ -42,6 +44,40 @@
             (push line members))))
       (or (nreverse members) (user-error "Empty recipient list: %s" file)))))
 
+(defun salih/mail-list-rows (members)
+  "Put MEMBERS on separate lines if they still match the draft's To field."
+  (save-excursion
+    (save-restriction
+      (message-narrow-to-headers)
+      (goto-char (point-min))
+      (when (and (equal members
+                        (split-string (or (message-field-value "To") "")
+                                      "," nil "[ \t\n]+"))
+                 (re-search-forward "^To:[^\n]*\\(?:\n[ \t]+[^\n]*\\)*" nil t))
+        ;; Keep the header itself out of the first recipient's deletion range.
+        (replace-match (concat "To: \n    " (string-join members ",\n    ")) t t)))))
+
+(defun salih/mail-finish-list-rows ()
+  "Unfold the first To row and clean up a comma left by deleting the last."
+  (save-excursion
+    (save-restriction
+      (message-narrow-to-headers)
+      (goto-char (point-min))
+      (when (re-search-forward "^To:[ \t]*\n[ \t]+" nil t)
+        (replace-match "To: " t t)
+        (end-of-line)
+        (while (looking-at "\n[ \t]")
+          (forward-line)
+          (end-of-line))
+        (skip-chars-backward " \t")
+        (when (eq (char-before) ?,) (delete-char -1))))))
+
+(defun salih/mail-list-setup ()
+  ;; Also handle drafts reopened after deleting recipients.
+  (add-hook 'message-send-hook #'salih/mail-finish-list-rows nil t))
+
+(add-hook 'mu4e-compose-mode-hook #'salih/mail-list-setup)
+
 (defun salih/mail-broadcast (file)
   "Compose to FILE's members.  Intellectuals uses To, other lists use Bcc."
   (interactive (list (read-file-name "Recipient list: " salih/mail-list-directory nil t)))
@@ -57,7 +93,9 @@
            (addresses (string-join members ", "))
            (draft (mu4e-compose-new (and visible addresses) nil
                                     (unless visible `((Bcc . ,addresses))))))
-      (with-current-buffer draft (message-goto-subject))
+      (with-current-buffer draft
+        (when visible (salih/mail-list-rows members))
+        (message-goto-subject))
       (message "%s: %d %s recipients" (file-name-base file) (length members)
                (if visible "To" "Bcc"))
       draft)))

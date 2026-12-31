@@ -35,8 +35,10 @@ Folders under On My Mac and local color changes won't appear in mu4e.
 ## Mailing lists
 
 Press `SPC o I` (uppercase I) or run `M-x salih/mail-intellectuals` to open
-one draft. Intellectuals puts everyone in **To**. Each recipient can see
-the other addresses and use Reply All. Review the draft before sending.
+one draft. Intellectuals puts each recipient on a separate line under **To**.
+In Evil normal mode, use `dd` on a person's line to leave them out of this
+message. Use `u` to undo. This keeps the saved list intact. Everyone in
+**To** can see the other addresses and use Reply All.
 
 `M-x salih/edit-intellectuals` opens `~/.doom.d/mail-lists/intellectuals.txt`.
 Use one address per line. Blank lines and lines starting with `#` are ignored.
@@ -50,6 +52,15 @@ Save the file before starting a new draft. Existing drafts keep their original
 recipients. The directory is ignored by Git, so copy it separately to a new
 machine. For another list, save a separate text file there and choose it with
 `M-x salih/mail-broadcast`. Other lists use Bcc.
+
+### Paste a screenshot
+
+In a mu4e draft, press `Ctrl+V` in insert or normal mode to attach an image
+from the macOS clipboard. The `pngpaste` utility (`brew install pngpaste`)
+converts it to PNG. The preview appears at the end of the draft and the
+file is stored in the message, so you can save and reopen it. With text on
+the clipboard, `Ctrl+V` still pastes in insert mode and starts block selection
+in normal mode.
 
 ### Share a link from macOS
 
