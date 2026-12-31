@@ -9,10 +9,10 @@ Use `SPC o i` for Personal plus Inbox. A message can briefly appear there
 before Mail files it. Run `M-x mu4e-update-mail-and-index` to refresh now.
 
 Threads with two or more replies start folded. The first message keeps its
-normal header with an inline count before the subject, such as
-`▸ 2 replies · 1 unread`. Only hidden replies count. Press `Tab` to toggle that
-thread or `Shift-Tab` to toggle all threads. A direct jump to a reply
-keeps it visible.
+normal header with a blue reply count at the far right. For example,
+`1 unread  ·  5 ❯` means five hidden replies, one of them unread. Long
+subjects shorten to fit. Press `Tab` to toggle that thread or `Shift-Tab` to
+toggle all threads. A direct jump to a reply keeps it visible.
 
 | Bookmark key | Folder |
 | --- | --- |
