@@ -35,10 +35,17 @@ Folders under On My Mac and local color changes won't appear in mu4e.
 ## Mailing lists
 
 Press `SPC o I` (uppercase I) or run `M-x salih/mail-intellectuals` to open
-one draft. Intellectuals puts each recipient on a separate line under **To**.
-In Evil normal mode, use `dd` on a person's line to leave them out of this
-message. Use `u` to undo. This keeps the saved list intact. Everyone in
-**To** can see the other addresses and use Reply All.
+one draft. Intellectuals uses a standard **To** field. The first address
+follows **To** and the rest appear on indented continuation lines.
+Everyone in **To** can see the other addresses and use Reply All.
+
+- Press `C-c C-f C-t` to reach the end of **To**. Append a comma, a space
+  and the next address. Use `M-q` in the field to wrap long lines.
+- To remove a recipient in this draft, put point at the start of their name
+  or address and press `C-c M-k` (`message-kill-address`). If you remove
+  the last one, remove any trailing comma too.
+- Press `C-c C-b` to write in the body. Keep the `--text follows this line--`
+  separator intact. A check stops sending if the header ends somewhere else.
 
 `M-x salih/edit-intellectuals` opens `~/.doom.d/mail-lists/intellectuals.txt`.
 Use one address per line. Blank lines and lines starting with `#` are ignored.
@@ -57,10 +64,11 @@ machine. For another list, save a separate text file there and choose it with
 
 In a mu4e draft, press `Ctrl+V` in insert or normal mode to attach an image
 from the macOS clipboard. The `pngpaste` utility (`brew install pngpaste`)
-converts it to PNG. The preview appears at the end of the draft and the
-file is stored in the message, so you can save and reopen it. With text on
-the clipboard, `Ctrl+V` still pastes in insert mode and starts block selection
-in normal mode.
+converts it to a private temporary PNG. Emacs adds its usual attachment
+tag at the end of the draft using `mml-attach-file`. Keep the file until
+you send. For a draft you intend to keep, save the image somewhere permanent
+and attach it with `C-c C-a`. With text on the clipboard, `Ctrl+V` still
+pastes in insert mode and starts block selection in normal mode.
 
 ### Share a link from macOS
 
