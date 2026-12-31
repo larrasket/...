@@ -30,9 +30,11 @@
     for (NSExtensionItem *item in self.extensionContext.inputItems) {
         for (NSItemProvider *provider in item.attachments) {
             if (![provider hasItemConformingToTypeIdentifier:UTTypeURL.identifier]) continue;
+            NSString *title = item.attributedTitle.string;
+            if (!title.length) title = provider.suggestedName;
             [provider loadObjectOfClass:NSURL.class completionHandler:^(id object, NSError *error) {
                 if (error) [self finish:error];
-                else OpenDraft(object, ^(NSError *err) { [self finish:err]; });
+                else OpenDraft(object, title, ^(NSError *err) { [self finish:err]; });
             }];
             return;
         }

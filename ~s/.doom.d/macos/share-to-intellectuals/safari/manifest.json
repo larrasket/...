@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Share to Intellectuals",
-  "version": "1.1",
-  "description": "Open the current link in an editable Emacs email draft.",
+  "version": "1.2",
+  "description": "Open an editable Emacs draft with the page title as the subject and the link in the body.",
   "permissions": ["activeTab", "nativeMessaging"],
   "background": { "scripts": ["background.js"], "persistent": false },
   "icons": { "128": "icon.png" },

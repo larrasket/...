@@ -26,11 +26,11 @@ then disable its Mac equivalent. Check rules with several alternative
 recipients or senders carefully. They may need multiple iCloud rules.
 Folders under On My Mac and local color changes won't appear in mu4e.
 
-## Private mailing lists
+## Mailing lists
 
 Press `SPC o I` (uppercase I) or run `M-x salih/mail-intellectuals` to open
-one draft. Everyone goes in Bcc. Leave To and Cc empty to keep the list
-private. Review the draft and send it normally when ready.
+one draft. Intellectuals puts everyone in **To**. Each recipient can see
+the other addresses and use Reply All. Review the draft before sending.
 
 `M-x salih/edit-intellectuals` opens `~/.doom.d/mail-lists/intellectuals.txt`.
 Use one address per line. Blank lines and lines starting with `#` are ignored.
@@ -43,18 +43,19 @@ sam@example.org
 Save the file before starting a new draft. Existing drafts keep their original
 recipients. The directory is ignored by Git, so copy it separately to a new
 machine. For another list, save a separate text file there and choose it with
-`M-x salih/mail-broadcast`.
+`M-x salih/mail-broadcast`. Other lists use Bcc.
 
 ### Share a link from macOS
 
 In Safari, click the **Share to Intellectuals** envelope beside Share.
-The button reads the current tab's URL on click. An exclamation mark means
+The button reads the current tab's title and URL on click. An exclamation mark means
 the link couldn't be handed off. Only HTTP and HTTPS links are supported.
 The original **Share → Share to Intellectuals** also works in other apps.
 
-Emacs opens a mu4e draft with the current list in Bcc and the cursor
-in Subject. Write a note above the link, change From if needed, and send
-when ready. Sharing never sends mail automatically.
+Emacs puts the list in To and uses the page title as the editable Subject.
+The cursor starts above the link, ready for a note. When a source provides
+only a URL, as Safari's standard Share menu can, the cursor starts in the
+empty Subject field instead. Sharing never sends mail automatically.
 
 To install on another Mac, use Apple's Command Line Tools and the same
 Doom configuration. The helper expects `/Applications/Emacs.app` with the

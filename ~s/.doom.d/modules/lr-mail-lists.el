@@ -1,4 +1,4 @@
-;;; lr-mail-lists.el --- Private mu4e broadcasts -*- lexical-binding: t; -*-
+;;; lr-mail-lists.el --- Local mu4e recipient lists -*- lexical-binding: t; -*-
 
 (require 'subr-x)
 (defvar doom-user-dir)
@@ -43,7 +43,7 @@
       (or (nreverse members) (user-error "Empty recipient list: %s" file)))))
 
 (defun salih/mail-broadcast (file)
-  "Open one unsent mu4e draft with the members of FILE in Bcc."
+  "Compose to FILE's members.  Intellectuals uses To, other lists use Bcc."
   (interactive (list (read-file-name "Recipient list: " salih/mail-list-directory nil t)))
   (let ((members (salih/mail-list-members file)))
     (require 'mu4e)
@@ -53,9 +53,13 @@
     (with-timeout (10 (user-error "Timed out waiting for the mu4e Maildir"))
       (while (not (plist-get (mu4e-server-properties) :root-maildir))
         (accept-process-output nil 0.05)))
-    (let ((draft (mu4e-compose-new nil nil `((Bcc . ,(string-join members ", "))))))
+    (let* ((visible (file-equal-p file (expand-file-name "intellectuals.txt" salih/mail-list-directory)))
+           (addresses (string-join members ", "))
+           (draft (mu4e-compose-new (and visible addresses) nil
+                                    (unless visible `((Bcc . ,addresses))))))
       (with-current-buffer draft (message-goto-subject))
-      (message "%s: %d Bcc recipients" (file-name-base file) (length members))
+      (message "%s: %d %s recipients" (file-name-base file) (length members)
+               (if visible "To" "Bcc"))
       draft)))
 
 (defun salih/edit-intellectuals ()
@@ -72,8 +76,8 @@
         (salih/mail-broadcast file)
       (salih/edit-intellectuals))))
 
-(defun salih/share-to-intellectuals (url)
-  "Open an unsent Intellectuals draft with URL below space for a note."
+(defun salih/share-to-intellectuals (url &optional title)
+  "Compose to Intellectuals with TITLE as the subject and URL below a note."
   (unless (string-match-p (rx bos (or "https://" "http://")
                               (+ (not (any space cntrl))) eos)
                           url)
@@ -82,12 +86,18 @@
   ;; remains editable and ordinary compose commands keep their prompts.
   (let* ((user-mail-address (default-value 'user-mail-address))
          (+mu4e-personal-addresses (list user-mail-address))
+         ;; A page title must never introduce a second mail header.
+         (subject (string-trim
+                   (replace-regexp-in-string
+                    (rx (+ (any space cntrl "\u2028\u2029"))) " " (or title ""))))
          (draft (salih/mail-intellectuals)))
     (with-current-buffer draft
       (when (derived-mode-p 'mu4e-compose-mode)
-        (message-goto-body)
-        (insert "\n\n" url "\n")
         (message-goto-subject)
+        (insert subject)
+        (message-goto-body)
+        (save-excursion (insert "\n\n" url "\n"))
+        (when (string-empty-p subject) (message-goto-subject))
         (when (bound-and-true-p evil-local-mode)
           (evil-insert-state))))
     (when (display-graphic-p)

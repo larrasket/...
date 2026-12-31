@@ -1,6 +1,6 @@
 import AppKit
 
-// The sandboxed share extension only passes a web URL. The helper owns the
+// The extensions pass a web URL and optional title. The helper owns the
 // emacsclient connection and never reads the mailing list or sends mail.
 final class ShareApp: NSObject, NSApplicationDelegate {
     private var pending = 0
@@ -18,11 +18,12 @@ final class ShareApp: NSObject, NSApplicationDelegate {
                   let url = URL(string: value),
                   ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
                   url.host?.isEmpty == false else { continue }
+            let title = components.queryItems?.first(where: { $0.name == "title" })?.value ?? ""
             pending += 1
             let workspace = NSWorkspace.shared
             workspace.openApplication(at: URL(fileURLWithPath: "/Applications/Emacs.app"),
                                       configuration: .init()) { app, error in
-                let failure = error?.localizedDescription ?? self.compose(url)
+                let failure = error?.localizedDescription ?? self.compose(url, title: title)
                 DispatchQueue.main.async {
                     if let failure {
                         let alert = NSAlert()
@@ -40,10 +41,13 @@ final class ShareApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func compose(_ url: URL) -> String? {
-        // Keep URL bytes out of the Lisp syntax and avoid shell interpretation.
-        let value = Data(url.absoluteString.utf8).base64EncodedString()
-        let form = "(salih/share-to-intellectuals (decode-coding-string (base64-decode-string \"\(value)\") 'utf-8))"
+    private func compose(_ url: URL, title: String) -> String? {
+        // Neither value can introduce Lisp syntax.
+        func argument(_ text: String) -> String {
+            let data = Data(text.utf8).base64EncodedString()
+            return "(decode-coding-string (base64-decode-string \"\(data)\") 'utf-8)"
+        }
+        let form = "(salih/share-to-intellectuals \(argument(url.absoluteString)) \(argument(title)))"
         let deadline = Date().addingTimeInterval(30)
         repeat {
             let task = Process()
